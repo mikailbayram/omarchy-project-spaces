@@ -7,10 +7,13 @@
 --          Without one, each project takes the theme's next colour in turn.
 --   icon:  optional; a glyph shown on the card instead of the initial, such as
 --          a Nerd Font icon ("󱓞") or an emoji
+--   image: optional; a logo (PNG, SVG, WebP, JPEG or ICO) for the card, and as
+--          a favicon beside the name in the bar. An absolute path, "~/...", or
+--          a path inside the project folder, such as "public/favicon.png".
 -- Saving this file takes effect on the next Hyprland reload (hyprctl reload).
 return {
   { name = "Acme Corp", dir = "~/Work/acme" },
-  { name = "Orbit", dir = "~/Work/orbit", color = "magenta" },
+  { name = "Orbit", dir = "~/Work/orbit", color = "magenta", image = "public/favicon.png" },
   { name = "Side Project", dir = "~/Work/side-project", icon = "󱓞" },
   { name = "Personal", dir = "~" },
 }

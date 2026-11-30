@@ -163,7 +163,9 @@ Item {
   property bool demo: false
   // ...on the wallpaper, unless "wallpaper": false asks for a plain backdrop.
   property bool demoWallpaper: true
-  readonly property var demoData: SpaceList.demoInput(root.homeDir, root.workDir)
+  // The plugin's own folder, for the demo's sample logo.
+  readonly property string pluginDir: decodeURIComponent(String(Qt.resolvedUrl(".")).replace(/^[a-z]+:\/\//, "").replace(/\/$/, ""))
+  readonly property var demoData: SpaceList.demoInput(root.homeDir, root.workDir, root.pluginDir)
   readonly property string wallpaperPath: root.homeDir + "/.local/state/omarchy/current/background"
 
   function open(payloadJson) {
@@ -493,6 +495,9 @@ Item {
               readonly property int maxIcons: card.home ? 4 : 6
               readonly property string label: card.home ? strings.t("home") : card.modelData.name
               readonly property string glyph: card.home ? "\uDB80\uDEDC" : card.modelData.icon
+              // The project's image, once it has loaded; until then, or if it
+              // can't, the icon or the initial.
+              readonly property bool showsImage: !!card.modelData.image && logo.status === Image.Ready
 
               // Where the slanted edges are at height y.
               function leftAt(y) { return root.skew * (1 - y / card.height) }
@@ -548,9 +553,11 @@ Item {
                 }
               }
 
-              // The cover, in the space's colour.
+              // The cover, in the space's colour. A project with an image goes
+              // without: its logo is identity enough.
               Shape {
                 anchors.fill: parent
+                visible: !card.showsImage
                 preferredRendererType: Shape.CurveRenderer
 
                 ShapePath {
@@ -574,7 +581,7 @@ Item {
                 width: card.width
                 height: card.cover
                 clip: true
-                visible: !card.glyph
+                visible: !card.glyph && !card.showsImage
 
                 Text {
                   id: initial
@@ -589,10 +596,33 @@ Item {
                 }
               }
 
+              // Or its image, as it is, on the plain card.
+              Item {
+                id: logoBox
+                visible: card.showsImage
+                anchors.horizontalCenter: parent.horizontalCenter
+                anchors.horizontalCenterOffset: root.skew * (1 - card.cover / card.height) / 2
+                y: (card.cover - height) / 2 + Style.space(10)
+                width: Math.round(card.cover * 0.58)
+                height: logoBox.width
+
+                Image {
+                  id: logo
+                  anchors.fill: parent
+                  source: card.modelData.image ? Util.fileUrl(card.modelData.image) : ""
+                  sourceSize.width: 256
+                  sourceSize.height: 256
+                  fillMode: Image.PreserveAspectFit
+                  asynchronous: true
+                  smooth: true
+                  mipmap: true
+                }
+              }
+
               // Or its icon, whole.
               Text {
                 textFormat: Text.PlainText
-                visible: !!card.glyph
+                visible: !!card.glyph && !card.showsImage
                 anchors.horizontalCenter: parent.horizontalCenter
                 anchors.horizontalCenterOffset: root.skew * (1 - card.cover / card.height) / 2
                 y: (card.cover - height) / 2 + Style.space(8)
@@ -611,14 +641,14 @@ Item {
                 width: Math.max(badge.height, numberText.implicitWidth + Style.space(12))
                 height: Style.space(24)
                 radius: Style.cornerRadius
-                color: Util.alpha(root.paper, 0.94)
+                color: card.showsImage ? Util.alpha(root.ink, 0.07) : Util.alpha(root.paper, 0.94)
 
                 Text {
                   id: numberText
                   textFormat: Text.PlainText
                   anchors.centerIn: parent
                   text: String(card.modelData.number)
-                  color: card.home ? root.ink : Qt.darker(card.tint, 1.1)
+                  color: card.home || card.showsImage ? root.ink : Qt.darker(card.tint, 1.1)
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.subtitle
                   font.weight: Font.Bold
@@ -634,7 +664,7 @@ Item {
                 width: hereRow.implicitWidth + Style.space(16)
                 height: badge.height
                 radius: Style.cornerRadius
-                color: Util.alpha(root.paper, 0.94)
+                color: card.showsImage ? Util.alpha(root.ink, 0.07) : Util.alpha(root.paper, 0.94)
 
                 Row {
                   id: hereRow
@@ -646,14 +676,14 @@ Item {
                     width: Style.space(7)
                     height: width
                     radius: width / 2
-                    color: card.home ? root.ink : Qt.darker(card.tint, 1.1)
+                    color: card.home || card.showsImage ? root.ink : Qt.darker(card.tint, 1.1)
                   }
 
                   Text {
                     textFormat: Text.PlainText
                     anchors.verticalCenter: parent.verticalCenter
                     text: strings.t("current")
-                    color: card.home ? root.ink : Qt.darker(card.tint, 1.1)
+                    color: card.home || card.showsImage ? root.ink : Qt.darker(card.tint, 1.1)
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.caption
                     font.weight: Font.Bold

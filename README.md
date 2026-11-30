@@ -7,14 +7,15 @@ every project. Press **Super + P** again and **Enter** to flip back.
 
 ![The Project Spaces switcher](preview.png)
 
-- **A switcher you can see at a glance:** a card for each project, in its own
-  colour, with the apps open in it. Number keys jump straight to a project.
+- **A switcher you can see at a glance:** a card for each project, with its
+  logo or in its own colour, and the apps open in it. Number keys jump straight
+  to a project.
 - **Workspaces per project:** each project keeps its own windows and remembers
   which workspace you were on, on every monitor.
 - **Home stays as it was:** outside a project you have Omarchy's ordinary
   numbered workspaces.
-- **The bar follows along:** it shows the current project's name and its
-  workspaces. Click the name to open the switcher.
+- **The bar follows along:** it shows the current project's name, with its logo
+  as a favicon, and its workspaces. Click the name to open the switcher.
 - **Terminals start in the project folder**, and Herdr attaches a session of
   the project's own.
 
@@ -79,7 +80,7 @@ switcher shows them:
 ```lua
 return {
   { name = "Acme Corp", dir = "~/Work/acme" },
-  { name = "Orbit", dir = "~/Work/orbit", color = "magenta" },
+  { name = "Orbit", dir = "~/Work/orbit", color = "magenta", image = "public/favicon.png" },
   { name = "Side Project", dir = "~/Work/side-project", icon = "󱓞" },
   { name = "Personal", dir = "~" },
 }
@@ -91,6 +92,7 @@ return {
 | `dir` | The folder its terminals and Herdr session start in. |
 | `color` | Optional. A theme colour (`blue`, `magenta`, `green`, `orange`, `cyan`, `red`, `yellow`, `brown`, `bright_blue`, …) or `#rrggbb`. Without one, projects take the theme's colours in turn, and follow theme changes. |
 | `icon` | Optional. A glyph shown on the card instead of the project's initial: a Nerd Font icon or an emoji. |
+| `image` | Optional. A logo for the project: PNG, SVG, WebP, JPEG or ICO. The card shows it in place of the coloured cover, and the bar shows it as a favicon beside the project's name. Crop away empty space around the logo: the card shows the image as it is. Give an absolute path, `~/…`, or a path inside the project's folder, such as `public/favicon.png`. If it can't be read, the card falls back to the icon or the initial. Qt draws SVGs with its SVG Tiny renderer, which skips some features, such as an `<svg>` inside another; if a logo looks wrong, use a PNG. |
 
 Changes take effect on the next `hyprctl reload`.
 

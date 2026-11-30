@@ -289,3 +289,21 @@ test("the demo is made-up projects in their own folders, with apps open in three
   assert.deepEqual(Object.keys(apps).sort(), ["s:", "s:Acme Corp", "s:Orbit", "s:Personal"])
   for (const space of demo.state.spaces) assert.ok(space.dir === HOME || space.dir.startsWith(WORK + "/"), space.dir)
 })
+
+test("images are absolute paths, as the core resolves them from ~ and the project folder", () => {
+  assert.equal(SpaceList.validImage(WORK + "/acme/public/favicon.png"), WORK + "/acme/public/favicon.png")
+  for (const bad of ["public/favicon.png", "~/logo.png", "/a\nb.png", "", 7, null, "/" + "x".repeat(4096)])
+    assert.equal(SpaceList.validImage(bad), "", String(bad))
+  const state = stateOf({ spaces: { Acme: { pinned: 1, image: WORK + "/acme/logo.svg" }, Orbit: { pinned: 2, image: "logo.svg" } } })
+  const list = items({ state })
+  assert.equal(list.find(item => item.key === "Acme").image, WORK + "/acme/logo.svg")
+  assert.equal(list.find(item => item.key === "Orbit").image, "")
+  assert.equal(list.find(item => item.home).image, "")
+})
+
+test("the demo's Orbit wears the sample logo that ships in examples/", () => {
+  const demo = SpaceList.demoInput(HOME, WORK, "/plugins/project-spaces")
+  const images = demo.state.spaces.map(space => space.image)
+  assert.deepEqual(images, ["", "/plugins/project-spaces/examples/orbit.svg", "", ""])
+  assert.ok(fs.existsSync(path.join(__dirname, "..", "examples", "orbit.svg")))
+})

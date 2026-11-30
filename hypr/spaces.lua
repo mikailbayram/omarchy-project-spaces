@@ -131,7 +131,7 @@ local function save()
   for name, space in pairs(state.spaces) do
     exported.spaces[name] = {
       dir = space.dir, lastSlot = space.lastSlot or 1, lastUsed = space.lastUsed or 0, pinned = space.pinned,
-      color = space.color, icon = space.icon,
+      color = space.color, icon = space.icon, image = space.image,
     }
   end
   write(STATE_DIR .. "/state.json", json(exported) .. "\n")
@@ -231,6 +231,22 @@ local function icon_of(value)
   return nil
 end
 
+-- A card and bar image: an absolute path, "~/...", or a path inside the
+-- project folder, such as "public/favicon.png".
+local function image_of(value, dir)
+  if type(value) ~= "string" or value == "" or #value > 4096 or value:find("%c") then
+    return nil
+  end
+  if value == "~" or value:sub(1, 2) == "~/" then
+    return HOME .. value:sub(2)
+  elseif value:sub(1, 1) == "/" then
+    return value
+  elseif dir then
+    return dir .. "/" .. value
+  end
+  return nil
+end
+
 -- Spaces named in ~/.config/omarchy-spaces/spaces.lua: the ones the switcher
 -- shows, in that order, with the colour and icon their cards take. Any other
 -- name still works as a space through o.spaces.switch, as a folder in ~/Work.
@@ -239,6 +255,7 @@ local function load_config()
     space.pinned = nil
     space.color = nil
     space.icon = nil
+    space.image = nil
   end
 
   local chunk = loadfile(CONFIG_DIR .. "/spaces.lua", "t", {})
@@ -258,6 +275,7 @@ local function load_config()
       space.pinned = index
       space.color = color_of(item.color)
       space.icon = icon_of(item.icon)
+      space.image = image_of(item.image, space.dir)
     end
   end
 end
@@ -278,7 +296,8 @@ end
 
 -- Show a workspace on a monitor, bringing it over from another monitor or
 -- creating it there, as Omarchy's per-monitor workspaces do. Named workspaces
--- always go by "name:", since Hyprland reads a negative id as relative.
+-- always go by "name:", since Hyprland reads a negative id as relative; but
+-- set_workspace takes the workspace's own name, and does nothing with "name:".
 local function show(monitor, target)
   local workspace = hl.get_workspace(target)
 
@@ -288,7 +307,7 @@ local function show(monitor, target)
   end
 
   if workspace then
-    monitor:set_workspace({ workspace = target })
+    monitor:set_workspace({ workspace = workspace.name })
   else
     hl.dispatch(hl.dsp.focus({ monitor = monitor.name }))
     hl.dispatch(hl.dsp.focus({ workspace = target }))
@@ -321,6 +340,104 @@ local function boot(name, dir)
   hl.exec_cmd("if [ -x " .. quote(own) .. " ]; then exec " .. quote(own) .. args
     .. "; elif [ -x " .. quote(default) .. " ]; then exec " .. quote(default) .. args .. "; fi")
 end
+
+-- ---------------------------------------------------------------------------
+-- Slide direction
+--
+-- Hyprland picks which way a workspace switch slides by comparing workspace
+-- ids, and a named workspace gets whatever negative id is free when it is
+-- made, so inside a space the slide went whichever way creation order said.
+-- Hyprland won't renumber a named workspace, and Omarchy renumbers positive
+-- ones, so each switch here forces the direction its numbers call for (and
+-- between spaces, their order in the switcher, Home last) through the
+-- workspacesIn/Out animations, then sets them back as the workspaces
+-- animation has them. hyprctl can't answer from inside Hyprland's own Lua, so
+-- that animation is fetched in the background after every config load.
+
+local ANIMATION_FILE = STATE_DIR .. "/animation.json"
+local animation = nil
+
+local function fetch_animation()
+  local file = o.shell_quote(ANIMATION_FILE)
+  hl.exec_cmd("mkdir -p " .. o.shell_quote(STATE_DIR) .. " && hyprctl animations -j > " .. file .. ".tmp && mv -f "
+    .. file .. ".tmp " .. file)
+end
+
+-- The workspaces animation as { enabled, speed, bezier, style }; nil until known.
+local function workspaces_animation()
+  if animation then
+    return animation
+  end
+
+  local file = io.open(ANIMATION_FILE, "r")
+  if not file then
+    return nil
+  end
+  local text = file:read("a") or ""
+  file:close()
+
+  local entry = text:match('{[^{}]-"name"%s*:%s*"workspaces"%s*,[^{}]*}')
+  if not entry then
+    return nil
+  end
+  local enabled = entry:match('"enabled"%s*:%s*(%a+)')
+  local speed = tonumber(entry:match('"speed"%s*:%s*([%d%.]+)') or "")
+  local bezier = entry:match('"bezier"%s*:%s*"([^"]*)"')
+  local style = entry:match('"style"%s*:%s*"([^"]*)"')
+  if not (enabled and speed and bezier and style) then
+    return nil
+  end
+
+  animation = { enabled = enabled == "true", speed = speed, bezier = bezier, style = style }
+  return animation
+end
+
+-- A slide style forced forward (as to a higher number) or back; nil for a
+-- style that doesn't slide.
+local function directed(style, forward)
+  local kind = style:match("^(%a+)")
+  if kind ~= "slide" and kind ~= "slidevert" and kind ~= "slidefade" and kind ~= "slidefadevert" then
+    return nil
+  end
+  local vertical = kind:find("vert$") ~= nil
+  local side = vertical and (forward and "bottom" or "top") or (forward and "right" or "left")
+  local percent = style:match("(%d+%%)%s*$")
+  return kind .. " " .. side .. (percent and (" " .. percent) or "")
+end
+
+-- Run a switch that slides forward or back, whatever the ids say.
+local function sliding(forward, fn)
+  local current = workspaces_animation()
+  local style = current and current.enabled and directed(current.style, forward)
+  if not style then
+    return fn()
+  end
+
+  local function set(value)
+    for _, leaf in ipairs({ "workspacesIn", "workspacesOut" }) do
+      hl.animation({ leaf = leaf, enabled = true, speed = current.speed, bezier = current.bezier, style = value })
+    end
+  end
+
+  set(style)
+  local ok, err = pcall(fn)
+  set(current.style)
+  if not ok then
+    error(err, 0)
+  end
+end
+
+-- A space's place in the switcher's order: the ones in spaces.lua in theirs,
+-- any other after them, and Home last.
+local function rank(name)
+  if name == "" then
+    return math.huge
+  end
+  local space = state.spaces[name]
+  return (space and space.pinned) or 1000
+end
+
+fetch_animation()
 
 -- ---------------------------------------------------------------------------
 -- Tracking
@@ -376,7 +493,7 @@ local function go(name, dir)
   end
 
   switching = true
-  local ok, err = pcall(function()
+  local ok, err = pcall(sliding, rank(name) > rank(from), function()
     if name == "" then
       for _, monitor in ipairs(list) do
         local id = state.home[monitor.name]
@@ -457,11 +574,17 @@ function M.focus(slot)
   local stock = o.workspaces.focus(slot)
   return action(function()
     local monitor = hl.get_active_monitor()
-    local name = monitor and space_of(monitor.active_workspace)
+    local name, number = nil, nil
+    if monitor then
+      name, number = space_of(monitor.active_workspace)
+    end
     if not name then
       return stock()
     end
-    hl.dispatch(hl.dsp.focus({ workspace = selector(name, monitor, slot) }))
+    local target = o.workspaces.workspace_id(monitor, slot)
+    sliding(target > number, function()
+      hl.dispatch(hl.dsp.focus({ workspace = selector(name, monitor, slot) }))
+    end)
   end, "o.spaces.focus(" .. slot .. ")")
 end
 
@@ -472,14 +595,19 @@ function M.move_window(slot, follow)
   return action(function()
     local window = hl.get_active_window()
     local monitor = hl.get_active_monitor()
-    local name = monitor and space_of(monitor.active_workspace)
+    local name, number = nil, nil
+    if monitor then
+      name, number = space_of(monitor.active_workspace)
+    end
     if not name then
       return stock()
     end
     if window then
-      hl.dispatch(hl.dsp.window.move({
-        workspace = selector(name, monitor, slot), follow = follow ~= false, window = "address:" .. window.address,
-      }))
+      sliding(o.workspaces.workspace_id(monitor, slot) > number, function()
+        hl.dispatch(hl.dsp.window.move({
+          workspace = selector(name, monitor, slot), follow = follow ~= false, window = "address:" .. window.address,
+        }))
+      end)
     end
   end, "o.spaces.move_window(" .. slot .. (follow == false and ", false" or "") .. ")")
 end
@@ -552,7 +680,12 @@ function M.cycle(step)
     local key = here and here_number or active.id
     for index, item in ipairs(list) do
       if item.key == key and #list > 1 then
-        hl.dispatch(hl.dsp.focus({ workspace = list[(index - 1 + step) % #list + 1].target }))
+        local target = list[(index - 1 + step) % #list + 1].target
+        if here then
+          sliding(step > 0, function() hl.dispatch(hl.dsp.focus({ workspace = target })) end)
+        else
+          hl.dispatch(hl.dsp.focus({ workspace = target }))
+        end
         return
       end
     end
@@ -625,7 +758,13 @@ o.workspaces.reconcile = function(added, gone)
   end
   local focused = hl.get_active_monitor()
 
-  reconcile(added, gone)
+  -- Reconciling puts each monitor on a numbered workspace for a moment. While a
+  -- space is on screen that is no visit home, so it isn't tracked: otherwise it
+  -- would become home's workspace, and the space we're in the previous one.
+  if next(views) ~= nil then
+    switching = true
+  end
+  local ok, err = pcall(reconcile, added, gone)
 
   local restored = false
   switching = true
@@ -642,6 +781,10 @@ o.workspaces.reconcile = function(added, gone)
     end
   end)
   switching = false
+
+  if not ok then
+    error(err, 0)
+  end
 end
 
 M.state = state

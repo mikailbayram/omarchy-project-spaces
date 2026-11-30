@@ -50,6 +50,13 @@ function validIcon(value) {
   return value.replace(/^\s+|\s+$/g, "")
 }
 
+// An image from spaces.lua, for the card and the bar: an absolute path, as the
+// core resolves "~/..." and paths inside the project folder. "" for anything else.
+function validImage(value) {
+  if (typeof value !== "string" || value.charAt(0) !== "/" || isControl(value) || value.length > 4096) return ""
+  return value
+}
+
 // A Lua string literal, or "" for text no name or folder should hold.
 function luaString(text) {
   var value = String(text)
@@ -76,8 +83,8 @@ function emptyState() {
 }
 
 // The core's state.json: { version, current, previous, spaces: { name: { dir,
-// lastSlot, lastUsed, pinned, color, icon } } }. Missing or unreadable is home
-// with no spaces.
+// lastSlot, lastUsed, pinned, color, icon, image } } }. Missing or unreadable is
+// home with no spaces.
 function parseState(raw) {
   var data = null
   try { data = JSON.parse(String(raw || "")) } catch (e) { return emptyState() }
@@ -100,7 +107,8 @@ function parseState(raw) {
       // Its place in ~/.config/omarchy-spaces/spaces.lua; 0 when it has none.
       pinned: pinned >= 1 && Math.floor(pinned) === pinned ? pinned : 0,
       color: validColor(entry.color),
-      icon: validIcon(entry.icon)
+      icon: validIcon(entry.icon),
+      image: validImage(entry.image)
     })
   }
 
@@ -202,7 +210,7 @@ function buildItems(input) {
     var space = known[keyOf(name)]
     if (!validName(name) || (space && space.pinned > 0)) continue
     if (others.some(function(other) { return other.name === name })) continue
-    others.push(space || { name: name, dir: "", lastUsed: 0, pinned: 0, color: "", icon: "" })
+    others.push(space || { name: name, dir: "", lastUsed: 0, pinned: 0, color: "", icon: "", image: "" })
   }
   others.sort(byName)
 
@@ -226,6 +234,7 @@ function buildItems(input) {
       number: items.length < MAX_NUMBERED ? items.length + 1 : -1,
       color: spaceColor(entry.color, items.length, input.palette, input.fallbackColor),
       icon: entry.icon || "",
+      image: entry.image || "",
       initial: monogram(entry.name),
       expression: expression
     })
@@ -234,7 +243,7 @@ function buildItems(input) {
   items.push({
     key: "", name: "", home: true, pinned: false, dir: homeDir, path: "", open: false,
     current: current === "", back: back === "", number: 0, color: input.fallbackColor || "",
-    icon: "", initial: "", expression: switchExpression("", "", workDir)
+    icon: "", image: "", initial: "", expression: switchExpression("", "", workDir)
   })
   return items
 }
@@ -333,16 +342,18 @@ function groupWindows(windows) {
 
 // Made-up projects for showing the switcher off without showing your own:
 // buildItems input plus the windows open in each, with apps most Omarchy
-// desktops have. Two cards take an icon, two their initial.
-function demoInput(homeDir, workDir) {
+// desktops have. One card takes an image (examples/orbit.svg in the plugin
+// folder, `pluginDir`), two an icon, one its initial.
+function demoInput(homeDir, workDir, pluginDir) {
   var work = String(workDir || "")
+  var logo = validImage(String(pluginDir || "") + "/examples/orbit.svg")
   var spaces = [
-    { name: "Acme Corp", dir: work + "/acme", pinned: 1, icon: "" },
-    { name: "Orbit", dir: work + "/orbit", pinned: 2, icon: "" },
-    { name: "Side Project", dir: work + "/side-project", pinned: 3, icon: "󱓞" },
-    { name: "Personal", dir: String(homeDir || ""), pinned: 4, icon: "󰋑" }
+    { name: "Acme Corp", dir: work + "/acme", pinned: 1, icon: "", image: "" },
+    { name: "Orbit", dir: work + "/orbit", pinned: 2, icon: "", image: logo },
+    { name: "Side Project", dir: work + "/side-project", pinned: 3, icon: "\uDB85\uDCDE", image: "" },
+    { name: "Personal", dir: String(homeDir || ""), pinned: 4, icon: "\uDB80\uDED1", image: "" }
   ].map(function(space) {
-    return { name: space.name, dir: space.dir, lastUsed: 0, pinned: space.pinned, color: "", icon: space.icon }
+    return { name: space.name, dir: space.dir, lastUsed: 0, pinned: space.pinned, color: "", icon: space.icon, image: space.image }
   })
   var windows = [
     ["Acme Corp", "chromium"], ["Acme Corp", "dev.zed.Zed"], ["Acme Corp", "com.mitchellh.ghostty"], ["Acme Corp", "Slack"],
@@ -366,6 +377,7 @@ if (typeof module !== "undefined") {
     validName: validName,
     validColor: validColor,
     validIcon: validIcon,
+    validImage: validImage,
     luaString: luaString,
     spaceOfWorkspace: spaceOfWorkspace,
     parseState: parseState,

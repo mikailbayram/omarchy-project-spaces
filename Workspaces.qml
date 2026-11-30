@@ -7,6 +7,7 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 import "SpaceSlots.js" as SpaceSlots
+import "SpaceList.js" as SpaceList
 
 BarWidget {
   id: root
@@ -260,6 +261,32 @@ BarWidget {
   readonly property string space: root.activeSpace ? root.activeSpace.space : ""
   readonly property bool inSpace: root.space !== ""
 
+  // Each space's image from spaces.lua, by "s:" + name, shown beside its name.
+  property var spaceImages: ({})
+  readonly property string spaceImage: root.inSpace ? (root.spaceImages["s:" + root.space] || "") : ""
+
+  function readSpaceImages(text) {
+    var state = SpaceList.parseState(text)
+    var next = {}
+    for (var i = 0; i < state.spaces.length; i++)
+      if (state.spaces[i].image) next["s:" + state.spaces[i].name] = state.spaces[i].image
+    root.spaceImages = next
+  }
+
+  FileView {
+    id: spaceStateFile
+    path: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/omarchy-spaces/state.json"
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: root.readSpaceImages(text())
+    onLoadFailed: root.readSpaceImages("")
+  }
+
+  // The core renames a fresh state file into place, which the watch can miss,
+  // so read it again on the way into a space, when its image is wanted.
+  onSpaceChanged: if (root.inSpace) spaceStateFile.reload()
+
   function spaceNumbers() {
     var list = []
     var values = Hyprland.workspaces.values
@@ -356,6 +383,10 @@ BarWidget {
       readonly property real padding: Style.space(7)
       readonly property real inset: Style.space(5)
       readonly property real nameLength: Math.min(chipLabel.implicitWidth, Style.space(140))
+      // The space's image, favicon-sized, before its name once it has loaded.
+      readonly property real iconSize: root.spaceImage !== "" && favicon.status === Image.Ready ? Math.round(Style.font.body * 1.3) : 0
+      readonly property real iconGap: chip.iconSize > 0 ? Style.space(5) : 0
+      readonly property real contentLength: chip.iconSize + chip.iconGap + chip.nameLength
 
       visible: root.inSpace
       Layout.rightMargin: root.vertical ? 0 : Style.space(3)
@@ -366,8 +397,8 @@ BarWidget {
       text: root.space
       labelVisible: false
       tooltipText: strings.t("switchSpace")
-      fixedWidth: root.vertical ? root.barSize : chip.nameLength + chip.padding * 2
-      fixedHeight: root.vertical ? chip.nameLength + chip.padding * 2 : root.barSize
+      fixedWidth: root.vertical ? root.barSize : chip.contentLength + chip.padding * 2
+      fixedHeight: root.vertical ? chip.contentLength + chip.padding * 2 : root.barSize
       onPressed: function() { root.toggleSwitcher() }
       onWheelMoved: function(delta) { root.scrollSpace(delta) }
 
@@ -379,10 +410,30 @@ BarWidget {
         color: Util.alpha(chip.foreground, 0.14)
       }
 
+      Image {
+        id: favicon
+        anchors.centerIn: parent
+        anchors.horizontalCenterOffset: root.vertical ? 0 : -(chip.nameLength + chip.iconGap) / 2
+        anchors.verticalCenterOffset: root.vertical ? -(chip.nameLength + chip.iconGap) / 2 : 0
+        width: chip.iconSize
+        height: chip.iconSize
+        visible: chip.iconSize > 0
+        scale: chip.pressScale
+        source: root.spaceImage ? Util.fileUrl(root.spaceImage) : ""
+        sourceSize.width: 64
+        sourceSize.height: 64
+        fillMode: Image.PreserveAspectFit
+        asynchronous: true
+        smooth: true
+        mipmap: true
+      }
+
       Text {
         id: chipLabel
         textFormat: Text.PlainText
         anchors.centerIn: parent
+        anchors.horizontalCenterOffset: root.vertical ? 0 : (chip.iconSize + chip.iconGap) / 2
+        anchors.verticalCenterOffset: root.vertical ? (chip.iconSize + chip.iconGap) / 2 : 0
         width: chip.nameLength
         rotation: root.vertical ? 90 : 0
         scale: chip.pressScale
