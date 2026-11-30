@@ -1,0 +1,10 @@
+#!/bin/bash
+# Runs the first time a space opens in a session (and again if all its windows
+# were closed). $1 is the space name, $2 its project folder.
+#
+# Give one project its own setup by copying this to
+# ~/.config/omarchy-spaces/boot/<name>. Delete this file to start spaces empty.
+
+dir=$2
+[ -d "$dir" ] || dir=$HOME
+exec setsid uwsm-app -- xdg-terminal-exec --dir="$dir"

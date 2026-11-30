@@ -1,0 +1,15 @@
+{
+  "home": "Home",
+  "current": "Current",
+  "idle": "Nothing open yet",
+  "homeIdle": "No windows",
+  "more": "+%1",
+  "empty": "No projects yet: add them to ~/.config/omarchy-spaces/spaces.lua",
+  "find": "Find: %1",
+  "noMatches": "No space matches “%1”",
+  "hint.move": "Move",
+  "hint.jump": "Jump",
+  "hint.switch": "Switch",
+  "hint.close": "Close",
+  "switchSpace": "Switch space"
+}
