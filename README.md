@@ -120,13 +120,31 @@ In the switcher:
 | Enter | Switch to the card under the cursor. The cursor starts on where you came from. |
 | Esc | Close. |
 
+## Apps stay out of your way
+
+Hyprland normally jumps to any window that asks for focus, wherever it is. With
+Project Spaces, apps never pull you out of the project you're in:
+
+- Launch an app that's already open in another project or at Home, from the
+  app launcher, the dock or a launch-or-focus key, and its window comes into
+  your project on a workspace of its own: the one you're on if that's empty,
+  or else the first empty one. You go with it, and what you were looking at
+  stays as it was.
+- When an app raises itself, say a link opening in a browser window elsewhere,
+  it stays where it is. Its project's card, or Home's, gets a red dot in the
+  switcher, and the bar shows one too, until you go there.
+
+Inside a project, and for scratchpads, nothing changes. An app with one window
+still has one window: it lives in the project you last brought it to.
+
 ## How it works
 
 Each project gets its own Hyprland named workspaces, `<project>:<N>`, where `N`
 is the number Omarchy gives that slot on that monitor. Omarchy's per-monitor
 workspaces leave named workspaces alone, so projects and Home never mix.
 Switching moves every monitor at once and returns each to the workspace it was
-on.
+on. Projects slide up and down, in the switcher's order, while a project's
+workspaces slide sideways, so the two never look alike.
 
 The Hyprland half keeps its state in `~/.local/state/omarchy-spaces/`. The shell
 half reads it there, along with the theme's colours, and switches by running

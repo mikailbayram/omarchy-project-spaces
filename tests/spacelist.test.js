@@ -83,7 +83,7 @@ test("a workspace belongs to a space only when it is named <space>:<N> with a ne
 test("a missing or broken state file is home with no spaces", () => {
   for (const raw of ["", "not json", "[]", "null", "{\"spaces\": []}"]) {
     const state = SpaceList.parseState(raw)
-    assert.deepEqual(state, { current: "", previous: "", spaces: [] }, raw)
+    assert.deepEqual(state, { current: "", previous: "", spaces: [], attention: [] }, raw)
   }
 })
 
@@ -306,4 +306,14 @@ test("the demo's Orbit wears the sample logo that ships in examples/", () => {
   const images = demo.state.spaces.map(space => space.image)
   assert.deepEqual(images, ["", "/plugins/project-spaces/examples/orbit.svg", "", ""])
   assert.ok(fs.existsSync(path.join(__dirname, "..", "examples", "orbit.svg")))
+})
+
+test("spaces marked for attention show on their cards, but never the one you're in", () => {
+  const state = SpaceList.parseState(JSON.stringify({ current: "Acme", previous: "", spaces: CONFIGURED,
+    attention: { "": true, Orbit: true, Acme: true, "bad:name": true, Personal: "yes" } }))
+  assert.deepEqual(state.attention.slice().sort(), ["", "Acme", "Orbit"])
+  const list = items({ state, current: "Acme" })
+  const marked = list.filter(item => item.attention).map(item => item.home ? "<home>" : item.key)
+  assert.deepEqual(marked, ["Orbit", "<home>"])
+  assert.deepEqual(SpaceList.parseState(JSON.stringify({ attention: ["Acme"] })).attention, [])
 })

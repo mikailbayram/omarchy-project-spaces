@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "mikailbayram.project-spaces",
   "name": "Project Spaces",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": "Mikail Bayram",
   "description": "A set of workspaces for each project: Super + P opens a deck of project cards, and the bar shows the current project's workspaces",
   "kinds": [

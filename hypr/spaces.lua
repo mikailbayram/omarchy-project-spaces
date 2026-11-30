@@ -42,7 +42,8 @@ local SWITCHER = "omarchy-shell shell toggle mikailbayram.project-spaces"
 -- current/previous: space names, "" for home.
 -- home: monitor name -> numbered workspace it showed when it last left home.
 -- spaces: name -> { dir, lastUsed, lastSlot, slots = { monitor name -> slot } }
-local state = { current = "", previous = "", home = {}, spaces = {} }
+-- attention: space name ("" for home) -> true while a window there wants you.
+local state = { current = "", previous = "", home = {}, spaces = {}, attention = {} }
 
 -- ---------------------------------------------------------------------------
 -- Persistence
@@ -127,7 +128,9 @@ end
 local function save()
   write(STATE_DIR .. "/state.lua", "return " .. lua_literal(state) .. "\n")
 
-  local exported = { version = 1, current = state.current, previous = state.previous, spaces = {} }
+  local exported = {
+    version = 1, current = state.current, previous = state.previous, spaces = {}, attention = state.attention,
+  }
   for name, space in pairs(state.spaces) do
     exported.spaces[name] = {
       dir = space.dir, lastSlot = space.lastSlot or 1, lastUsed = space.lastUsed or 0, pinned = space.pinned,
@@ -152,6 +155,7 @@ local function load()
   state.previous = type(data.previous) == "string" and data.previous or ""
   state.home = type(data.home) == "table" and data.home or {}
   state.spaces = type(data.spaces) == "table" and data.spaces or {}
+  state.attention = type(data.attention) == "table" and data.attention or {}
 end
 
 load()
@@ -348,10 +352,11 @@ end
 -- ids, and a named workspace gets whatever negative id is free when it is
 -- made, so inside a space the slide went whichever way creation order said.
 -- Hyprland won't renumber a named workspace, and Omarchy renumbers positive
--- ones, so each switch here forces the direction its numbers call for (and
--- between spaces, their order in the switcher, Home last) through the
--- workspacesIn/Out animations, then sets them back as the workspaces
--- animation has them. hyprctl can't answer from inside Hyprland's own Lua, so
+-- ones, so each switch here forces the direction its numbers call for through
+-- the workspacesIn/Out animations, then sets them back as the workspaces
+-- animation has them. Switching spaces slides on the other axis, in their order
+-- in the switcher with Home last, so it never looks like a move between a
+-- space's workspaces. hyprctl can't answer from inside Hyprland's own Lua, so
 -- that animation is fetched in the background after every config load.
 
 local ANIMATION_FILE = STATE_DIR .. "/animation.json"
@@ -392,23 +397,28 @@ local function workspaces_animation()
   return animation
 end
 
--- A slide style forced forward (as to a higher number) or back; nil for a
--- style that doesn't slide.
-local function directed(style, forward)
+-- A slide style forced forward (as to a higher number) or back, on the style's
+-- own axis or, `across`, the other one; nil for a style that doesn't slide.
+local function directed(style, forward, across)
   local kind = style:match("^(%a+)")
   if kind ~= "slide" and kind ~= "slidevert" and kind ~= "slidefade" and kind ~= "slidefadevert" then
     return nil
   end
   local vertical = kind:find("vert$") ~= nil
+  if across then
+    vertical = not vertical
+  end
+  local base = kind:find("^slidefade") and "slidefade" or "slide"
   local side = vertical and (forward and "bottom" or "top") or (forward and "right" or "left")
   local percent = style:match("(%d+%%)%s*$")
-  return kind .. " " .. side .. (percent and (" " .. percent) or "")
+  return base .. (vertical and "vert" or "") .. " " .. side .. (percent and (" " .. percent) or "")
 end
 
--- Run a switch that slides forward or back, whatever the ids say.
-local function sliding(forward, fn)
+-- Run a switch that slides forward or back, whatever the ids say; `across`
+-- slides on the other axis, as switching spaces does.
+local function sliding(forward, fn, across)
   local current = workspaces_animation()
-  local style = current and current.enabled and directed(current.style, forward)
+  local style = current and current.enabled and directed(current.style, forward, across)
   if not style then
     return fn()
   end
@@ -464,6 +474,7 @@ local function sync()
       entry(current).lastUsed = os.time()
     end
   end
+  state.attention[current] = nil
 
   save()
 end
@@ -505,10 +516,12 @@ local function go(name, dir)
         show(monitor, tostring(id))
       end
     else
+      -- Back to the slot each monitor was on, even in a space with nothing left
+      -- open, where the boot hook then opens its windows.
       local space = entry(name, dir)
       local fresh = not open_spaces()[name]
       for _, monitor in ipairs(list) do
-        show(monitor, selector(name, monitor, (not fresh and space.slots[monitor.name]) or 1))
+        show(monitor, selector(name, monitor, space.slots[monitor.name] or 1))
       end
       space.lastUsed = os.time()
       if fresh then
@@ -520,11 +533,12 @@ local function go(name, dir)
     if not now or now.name ~= focused.name then
       hl.dispatch(hl.dsp.focus({ monitor = focused.name }))
     end
-  end)
+  end, true)
   switching = false
 
   state.previous = from
   state.current = name
+  state.attention[name] = nil
   save()
 
   if not ok then
@@ -743,6 +757,145 @@ function M.herdr()
   o.bind_commands[launch] = "omarchy-launch-terminal herdr"
   return launch
 end
+
+-- ---------------------------------------------------------------------------
+-- Apps never pull you out of a space
+--
+-- Hyprland focuses a window that asks to be activated, wherever it is, so
+-- opening an app that was already open, or a link, pulled you into whichever
+-- space its window was in. Now a window in another space comes to you when you
+-- asked for it: you picked its app in the launcher a moment ago, or focused it
+-- with a launch-or-focus key, the dock or a script. It gets a workspace of its
+-- own, so what you were looking at is never split. Otherwise it stays where it
+-- is, and its space is marked for attention in the switcher and the bar until
+-- you go there. Within a space, and for scratchpads, nothing changes.
+
+-- Layers whose closing means you just launched something, and for how long
+-- after that an app activating counts as you asking for it.
+local LAUNCHERS = { ["omarchy-menu"] = true, ["omarchy-dock-apps"] = true }
+local LAUNCH_SECONDS = 6
+local launched_at = nil
+
+hl.on("layer.closed", function(layer)
+  if layer and LAUNCHERS[layer.namespace] then
+    launched_at = os.time()
+  end
+end)
+
+-- Where a window or the screen is: a space name, "" for home, nil for a
+-- special workspace.
+local function place(workspace)
+  if not workspace or workspace.special then
+    return nil
+  end
+  return space_of(workspace) or ""
+end
+
+-- Move a window into the space in front of you, or home: onto the workspace
+-- you're on if that's empty, or else the first empty one there, taking you with
+-- it. Only with every slot taken does it join the workspace you're on.
+local function bring(window, monitor)
+  local workspace = monitor.active_workspace
+  local name, number = space_of(workspace)
+  local current = slot_of(number or workspace.id)
+  local here = workspace.id < 0 and ("name:" .. bare(workspace.name)) or tostring(workspace.id)
+  local address = "address:" .. window.address
+
+  local function target_of(slot)
+    if name then
+      return selector(name, monitor, slot)
+    end
+    return tostring(o.workspaces.workspace_id(monitor, slot))
+  end
+
+  local slot = nil
+  if (workspace.windows or 0) > 0 then
+    for candidate = 1, SLOTS do
+      local existing = hl.get_workspace(target_of(candidate))
+      if not existing or (existing.windows or 0) == 0 then
+        slot = candidate
+        break
+      end
+    end
+  end
+
+  if not slot or target_of(slot) == here then
+    hl.dispatch(hl.dsp.window.move({ workspace = here, follow = false, window = address }))
+    return
+  end
+  sliding(slot > current, function()
+    hl.dispatch(hl.dsp.window.move({ workspace = target_of(slot), follow = true, window = address }))
+  end)
+end
+
+-- The space a window is in, when that isn't where you are; nil otherwise.
+local function elsewhere(window, monitor)
+  if not window or not monitor then
+    return nil
+  end
+  local there = place(window.workspace)
+  local here = place(monitor.active_workspace)
+  if there == nil or here == nil or there == here then
+    return nil
+  end
+  return there
+end
+
+-- Hyprland reports the activation before it decides to focus, so the window
+-- can still be brought here, or kept from taking focus this once.
+hl.on("window.urgent", function(window)
+  if switching then
+    return
+  end
+  local monitor = hl.get_active_monitor()
+  local there = elsewhere(window, monitor)
+  if not there then
+    return
+  end
+
+  if launched_at and os.time() - launched_at <= LAUNCH_SECONDS then
+    launched_at = nil
+    local ok, err = pcall(bring, window, monitor)
+    if not ok then
+      hl.exec_cmd(o.notify("Spaces: " .. tostring(err)))
+    end
+    return
+  end
+
+  local address = "address:" .. window.address
+  hl.dispatch(hl.dsp.window.set_prop({ prop = "focus_on_activate", value = "0", window = address }))
+  hl.timer(function()
+    if hl.get_window(address) then
+      hl.dispatch(hl.dsp.window.set_prop({ prop = "focus_on_activate", value = "unset", window = address }))
+    end
+  end, { type = "oneshot", timeout = 1 })
+
+  if not state.attention[there] then
+    state.attention[there] = true
+    save()
+  end
+end)
+
+-- Focusing a window through Lua, as Omarchy's launch-or-focus keys, the dock
+-- and scripts do, brings the window here first. Wrapped once: a reload finds
+-- the original under the wrapper it left.
+local wrapped = rawget(_G, "__project_spaces_focus") or setmetatable({}, { __mode = "k" })
+rawset(_G, "__project_spaces_focus", wrapped)
+local focus = wrapped[hl.dsp.focus] or hl.dsp.focus
+local function focus_here(args)
+  if not switching and type(args) == "table" and type(args.window) == "string" then
+    pcall(function()
+      local monitor = hl.get_active_monitor()
+      local window = hl.get_window(args.window)
+      if elsewhere(window, monitor) then
+        bring(window, monitor)
+      end
+    end)
+  end
+  return focus(args)
+end
+wrapped[focus_here] = focus
+hl.dsp.focus = focus_here
 
 -- Omarchy puts every monitor back on a numbered workspace of its own whenever it
 -- reconciles them, which includes every config reload. Put a monitor that was

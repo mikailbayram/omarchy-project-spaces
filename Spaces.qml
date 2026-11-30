@@ -693,6 +693,20 @@ Item {
                 }
               }
 
+              // A window in this space wants you.
+              Rectangle {
+                id: wants
+                visible: card.modelData.attention === true
+                x: card.rightAt(wants.y + wants.height) - wants.width - root.pad
+                y: root.pad + (badge.height - wants.height) / 2
+                width: Style.space(12)
+                height: wants.width
+                radius: wants.width / 2
+                color: Commons.Color.urgent
+                border.width: Style.space(2)
+                border.color: root.paper
+              }
+
               Text {
                 id: nameText
                 textFormat: Text.PlainText

@@ -261,9 +261,12 @@ BarWidget {
   readonly property string space: root.activeSpace ? root.activeSpace.space : ""
   readonly property bool inSpace: root.space !== ""
 
-  // Each space's image from spaces.lua, by "s:" + name, shown beside its name.
+  // Each space's image from spaces.lua, by "s:" + name, shown beside its name,
+  // and the spaces ("" for home) where a window wants you.
   property var spaceImages: ({})
+  property var attentionSpaces: []
   readonly property string spaceImage: root.inSpace ? (root.spaceImages["s:" + root.space] || "") : ""
+  readonly property bool othersWant: root.attentionSpaces.some(function(name) { return name !== root.space })
 
   function readSpaceImages(text) {
     var state = SpaceList.parseState(text)
@@ -271,6 +274,7 @@ BarWidget {
     for (var i = 0; i < state.spaces.length; i++)
       if (state.spaces[i].image) next["s:" + state.spaces[i].name] = state.spaces[i].image
     root.spaceImages = next
+    root.attentionSpaces = state.attention
   }
 
   FileView {
@@ -284,8 +288,16 @@ BarWidget {
   }
 
   // The core renames a fresh state file into place, which the watch can miss,
-  // so read it again on the way into a space, when its image is wanted.
-  onSpaceChanged: if (root.inSpace) spaceStateFile.reload()
+  // so read it again on the way into a space, and every couple of seconds for
+  // the attention mark.
+  onSpaceChanged: spaceStateFile.reload()
+
+  Timer {
+    interval: 2000
+    repeat: true
+    running: true
+    onTriggered: spaceStateFile.reload()
+  }
 
   function spaceNumbers() {
     var list = []
@@ -372,7 +384,7 @@ BarWidget {
     id: grid
     anchors.fill: parent
     anchors.rightMargin: root.trailingGap
-    columns: root.vertical ? 1 : (root.inSpace ? root.spaceNumbers().length + 1 : root.workspaceIds().length)
+    columns: root.vertical ? 1 : (root.inSpace ? root.spaceNumbers().length + 1 : root.workspaceIds().length) + (root.othersWant ? 1 : 0)
     columnSpacing: root.vertical ? 0 : Style.space(1)
     rowSpacing: root.vertical ? Style.space(2) : 0
 
@@ -509,6 +521,28 @@ BarWidget {
           else root.focusWorkspace(modelData)
         }
         onWheelMoved: function(delta) { root.scrollWorkspaces(delta) }
+      }
+    }
+
+    // Another space, or home, has a window that wants you; a click opens the
+    // switcher, where its card is marked.
+    Item {
+      visible: root.othersWant
+      Layout.preferredWidth: root.vertical ? root.barSize : Style.space(14)
+      Layout.preferredHeight: root.vertical ? Style.space(14) : root.barSize
+
+      Rectangle {
+        anchors.centerIn: parent
+        width: Style.space(7)
+        height: width
+        radius: width / 2
+        color: Commons.Color.urgent
+      }
+
+      MouseArea {
+        anchors.fill: parent
+        cursorShape: Qt.PointingHandCursor
+        onClicked: root.toggleSwitcher()
       }
     }
   }

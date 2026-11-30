@@ -79,7 +79,7 @@ function keyOf(name) {
 }
 
 function emptyState() {
-  return { current: "", previous: "", spaces: [] }
+  return { current: "", previous: "", spaces: [], attention: [] }
 }
 
 // The core's state.json: { version, current, previous, spaces: { name: { dir,
@@ -116,7 +116,15 @@ function parseState(raw) {
     return typeof value === "string" && (value === "" || validName(value)) ? value : ""
   }
 
-  return { current: spaceName(data.current), previous: spaceName(data.previous), spaces: spaces }
+  // The spaces ("" for home) where a window wants you, as the core marks them.
+  var attention = []
+  var marks = data.attention && typeof data.attention === "object" && !Array.isArray(data.attention) ? data.attention : {}
+  var marked = Object.keys(marks)
+  for (var a = 0; a < marked.length && attention.length < MAX_SPACES; a++) {
+    if (marks[marked[a]] === true && (marked[a] === "" || validName(marked[a]))) attention.push(marked[a])
+  }
+
+  return { current: spaceName(data.current), previous: spaceName(data.previous), spaces: spaces, attention: attention }
 }
 
 // The theme's colors.toml as { "c:<name>": "#rrggbb" } for each colour it sets.
@@ -192,6 +200,9 @@ function buildItems(input) {
   var openSpaces = Array.isArray(input.openSpaces) ? input.openSpaces : []
   for (var o = 0; o < openSpaces.length; o++) open[keyOf(openSpaces[o])] = true
   var back = backTarget(state, current)
+  var wanted = {}
+  var attention = Array.isArray(state.attention) ? state.attention : []
+  for (var w = 0; w < attention.length; w++) if (attention[w] !== current) wanted[keyOf(attention[w])] = true
 
   function byName(left, right) {
     return left.name < right.name ? -1 : (left.name > right.name ? 1 : 0)
@@ -231,6 +242,7 @@ function buildItems(input) {
       open: open[keyOf(entry.name)] === true,
       current: current === entry.name,
       back: back === entry.name,
+      attention: wanted[keyOf(entry.name)] === true,
       number: items.length < MAX_NUMBERED ? items.length + 1 : -1,
       color: spaceColor(entry.color, items.length, input.palette, input.fallbackColor),
       icon: entry.icon || "",
@@ -242,7 +254,8 @@ function buildItems(input) {
 
   items.push({
     key: "", name: "", home: true, pinned: false, dir: homeDir, path: "", open: false,
-    current: current === "", back: back === "", number: 0, color: input.fallbackColor || "",
+    current: current === "", back: back === "", attention: wanted[keyOf("")] === true,
+    number: 0, color: input.fallbackColor || "",
     icon: "", image: "", initial: "", expression: switchExpression("", "", workDir)
   })
   return items
