@@ -12,7 +12,7 @@ test("only named workspaces called <space>:<N> with a negative id belong to a sp
   assert.deepEqual(SpaceSlots.spaceOf(-1338, "acme:13"), { space: "acme", number: 13 })
   assert.deepEqual(SpaceSlots.spaceOf(-1339, "name:orbit:1"), { space: "orbit", number: 1 })
   assert.deepEqual(SpaceSlots.spaceOf(-1340, "a:b:2"), { space: "a:b", number: 2 })
-  assert.deepEqual(SpaceSlots.spaceOf(-1341, "Linkifunnels Landing:4"), { space: "Linkifunnels Landing", number: 4 })
+  assert.deepEqual(SpaceSlots.spaceOf(-1341, "Acme Landing:4"), { space: "Acme Landing", number: 4 })
   assert.equal(SpaceSlots.spaceOf(3, "3"), null)
   assert.equal(SpaceSlots.spaceOf(13, "acme:13"), null)
   assert.equal(SpaceSlots.spaceOf(-98, "special:scratchpad"), null)

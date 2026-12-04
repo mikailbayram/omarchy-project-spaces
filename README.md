@@ -18,6 +18,8 @@ every project. Press **Super + P** again and **Enter** to flip back.
   as a favicon, and its workspaces. Click the name to open the switcher.
 - **Terminals start in the project folder**, and Herdr attaches a session of
   the project's own.
+- **Apps of its own:** a project can run its own copy of an app that otherwise
+  runs only once, such as T3 Code.
 
 ## Requirements
 
@@ -89,10 +91,11 @@ return {
 | Field | |
 |---|---|
 | `name` | What the project is called. No `:` or `/`. |
-| `dir` | The folder its terminals and Herdr session start in. |
+| `dir` | The folder its terminals and Herdr session start in. Agents working in it count as the project's. |
 | `color` | Optional. A theme colour (`blue`, `magenta`, `green`, `orange`, `cyan`, `red`, `yellow`, `brown`, `bright_blue`, …) or `#rrggbb`. Without one, projects take the theme's colours in turn, and follow theme changes. |
 | `icon` | Optional. A glyph shown on the card instead of the project's initial: a Nerd Font icon or an emoji. |
 | `image` | Optional. A logo for the project: PNG, SVG, WebP, JPEG or ICO. The card shows it in place of the coloured cover, and the bar shows it as a favicon beside the project's name. Crop away empty space around the logo: the card shows the image as it is. Give an absolute path, `~/…`, or a path inside the project's folder, such as `public/favicon.png`. If it can't be read, the card falls back to the icon or the initial. Qt draws SVGs with its SVG Tiny renderer, which skips some features, such as an `<svg>` inside another; if a logo looks wrong, use a PNG. |
+| `apps` | Optional. Apps the project runs its own copy of, such as `{ "t3code" }`. Without it, the project gets the `apps` at the top of the file, if any; `{}` gives it none. See [A project's own copy of an app](#a-projects-own-copy-of-an-app). |
 
 Changes take effect on the next `hyprctl reload`.
 
@@ -133,9 +136,97 @@ Project Spaces, apps never pull you out of the project you're in:
 - When an app raises itself, say a link opening in a browser window elsewhere,
   it stays where it is. Its project's card, or Home's, gets a red dot in the
   switcher, and the bar shows one too, until you go there.
+- A window opens where it was started, even after you've moved on. Start a
+  long command or an agent in one project, go and work in another, and what it
+  opens appears beside the terminal it came from, as if you'd stayed, without
+  taking focus.
+- A browser that an agent drives never opens where you're looking. Agents'
+  browser tools start it with remote-control flags, which is how Project Spaces
+  tells it from yours. It gets a workspace of its own in the project whose
+  folder the agent works in, or at Home when that folder is no project's, even
+  if a window in a project started the agent. A git worktree of a project's
+  repository counts as the project's folder. The browser never takes focus or
+  asks for attention, and keeps drawing out of sight, so the agent's
+  screenshots still work.
 
 Inside a project, and for scratchpads, nothing changes. An app with one window
-still has one window: it lives in the project you last brought it to.
+still has one window: it lives in the project you last brought it to, unless a
+project has its own copy (see below). An app that already has a window opens
+its next one in front of you, as a browser's new window does. An agent in a
+Herdr or tmux pane has no window to trace back to, so what it opens goes to the
+project whose folder it runs in.
+
+If a window turns up somewhere you didn't expect,
+`~/.local/state/omarchy-spaces/placements.log` lists each window Project Spaces
+moved, where to, and why.
+
+## A project's own copy of an app
+
+Some apps only ever run once, with a single window, T3 Code among them. A
+project can run its own copy of such an app, with its own data, beside the one
+you already have, which everywhere else shares. List the app under the
+project's `apps`:
+
+```lua
+{ name = "Orbit", dir = "~/Work/orbit", apps = { "t3code" } },
+```
+
+To give every project its own copy, new ones too, list the app at the top of
+`spaces.lua` instead. A project that lists its own `apps` gets those in its
+place, so `apps = {}` keeps a project on the app you already had:
+
+```lua
+return {
+  apps = { "t3code" },
+  { name = "Orbit", dir = "~/Work/orbit" },
+  { name = "Acme Corp", dir = "~/Work/acme" },
+  { name = "Personal", dir = "~", apps = {} },
+}
+```
+
+- Launching the app in that project, from the app launcher, the dock or a
+  launch-or-focus key, opens the project's copy, starting it if it isn't
+  running. Anywhere else you get the app you already had, as before.
+- The copy's windows open in its project, even if you moved on while it was
+  starting, and never leave it. Asking for the app somewhere else gets you the
+  copy that belongs there.
+- Each copy keeps its data in `~/.local/share/omarchy-spaces/apps/<app>/<project>`.
+  The app finds that data in its usual folders, so it starts as a second copy
+  instead of handing over to the one already running.
+
+To make this work, Project Spaces points the app's launcher entry at
+`bin/project-spaces-app`, keeping the original command in the entry. It puts
+the entry back when no project lists the app. If you remove Project Spaces
+first, the entry still starts the app as before.
+
+Project Spaces knows how to copy T3 Code (`t3code`). A new copy starts with
+your settings and keybindings, but none of your threads, and isn't signed in to
+your T3 account until you sign in there. `t3code://` links open in the T3 Code
+you already had, and that one updates the app for all of them.
+
+For another app, give its recipe in place of its name:
+
+```lua
+local obsidian = { id = "obsidian", class = "obsidian", data = { "~/.config/obsidian" } }
+
+return {
+  { name = "Orbit", dir = "~/Work/orbit", apps = { "t3code", obsidian } },
+}
+```
+
+| Field | |
+|---|---|
+| `id` | The app's launcher entry, without `.desktop`. |
+| `class` | Its window class, as `hyprctl clients` shows it. |
+| `data` | The folders it keeps its data in under `~/.config`, `~/.cache`, `~/.local/share` or `~/.local/state`. A copy gets its own through `XDG_CONFIG_HOME` and the like, with links back to everything else there, so the programs it runs still find their own settings. |
+| `homes` | Folders it keeps elsewhere in your home, each with the variable the app moves it by, such as `{ T3CODE_HOME = "~/.t3" }`. |
+| `env` | More variables for the copy. |
+| `seed` | Files and folders a new copy starts with, copied from yours. |
+| `entries` | Its launcher entries, if not just `id`. |
+
+An app that keeps itself to one copy through the session's message bus
+(D-Bus), as most GNOME and KDE apps and 1Password do, can't run a second copy
+this way.
 
 ## How it works
 
@@ -145,6 +236,11 @@ workspaces leave named workspaces alone, so projects and Home never mix.
 Switching moves every monitor at once and returns each to the workspace it was
 on. Projects slide up and down, in the switcher's order, while a project's
 workspaces slide sideways, so the two never look alike.
+
+Docking and undocking keep you in the project you were in. When a monitor is
+unplugged, its project workspaces move to a remaining monitor and are numbered
+after that monitor's own. Omarchy does the same for Home. When the monitor comes
+back, they return to it under their old numbers.
 
 The Hyprland half keeps its state in `~/.local/state/omarchy-spaces/`. The shell
 half reads it there, along with the theme's colours, and switches by running
@@ -178,8 +274,10 @@ hyprctl dispatch 'o.spaces.send_window("Orbit")'   # send the active window ther
 
 3. Delete the Project Spaces lines from `~/.config/hypr/hyprland.lua` and run
    `hyprctl reload`. Omarchy's own keys come back.
-4. Optional: delete your projects and state with
-   `rm -rf ~/.config/omarchy-spaces ~/.local/state/omarchy-spaces`.
+4. Optional: delete your projects, state and apps' copies with
+   `rm -rf ~/.config/omarchy-spaces ~/.local/state/omarchy-spaces ~/.local/share/omarchy-spaces`.
+   To put the launcher entries of apps with copies back exactly as they were,
+   take every `apps` out of `spaces.lua` and run `hyprctl reload` before step 2.
 
 ## Development
 

@@ -43,7 +43,9 @@ local SWITCHER = "omarchy-shell shell toggle mikailbayram.project-spaces"
 -- home: monitor name -> numbered workspace it showed when it last left home.
 -- spaces: name -> { dir, lastUsed, lastSlot, slots = { monitor name -> slot } }
 -- attention: space name ("" for home) -> true while a window there wants you.
-local state = { current = "", previous = "", home = {}, spaces = {}, attention = {} }
+-- merged: a space's workspace that left an unplugged monitor's block -> where
+-- it came from (see "Monitors coming and going").
+local state = { current = "", previous = "", home = {}, spaces = {}, attention = {}, merged = {} }
 
 -- ---------------------------------------------------------------------------
 -- Persistence
@@ -84,13 +86,20 @@ local function json(value)
   elseif kind == "boolean" then
     return tostring(value)
   elseif kind == "table" then
+    local parts = {}
+    if #value > 0 then
+      for _, item in ipairs(value) do
+        parts[#parts + 1] = json(item)
+      end
+      return "[" .. table.concat(parts, ",") .. "]"
+    end
+
     local keys = {}
     for key in pairs(value) do
       keys[#keys + 1] = tostring(key)
     end
     table.sort(keys)
 
-    local parts = {}
     for _, key in ipairs(keys) do
       parts[#parts + 1] = json(key) .. ":" .. json(value[key])
     end
@@ -156,6 +165,7 @@ local function load()
   state.home = type(data.home) == "table" and data.home or {}
   state.spaces = type(data.spaces) == "table" and data.spaces or {}
   state.attention = type(data.attention) == "table" and data.attention or {}
+  state.merged = type(data.merged) == "table" and data.merged or {}
 end
 
 load()
@@ -251,15 +261,119 @@ local function image_of(value, dir)
   return nil
 end
 
+-- ---------------------------------------------------------------------------
+-- Apps with a copy in each project
+--
+-- A project can run its own copy of an app, with its own data, beside the copy
+-- you already had, which the rest share. A project's apps lists them; apps at
+-- the top of spaces.lua gives every project, new ones too, a copy unless it
+-- lists its own. bin/project-spaces-app starts copies:
+-- Project Spaces points the app's launcher entries at it, and it gives the
+-- copy that project's folders in place of the app's own. A recipe says where an
+-- app keeps its data, so a copy can have its own:
+--   class:   the app's window class
+--   entries: the launcher entries that start it, by id (default: the app's id)
+--   data:    its folders under ~/.config, ~/.cache, ~/.local/share and
+--            ~/.local/state, which reach the copy through the XDG variables
+--   homes:   other folders, each moved by a variable of the app's own
+--   env:     more variables for the copy
+--   seed:    files a new copy starts with, copied from yours
+
+local SOURCE = (debug and debug.getinfo and debug.getinfo(1, "S").source) or ""
+local PLUGIN = SOURCE:match("^@(.+)/hypr/[^/]+$") or (HOME .. "/.config/omarchy/plugins/mikailbayram.project-spaces")
+local APP_SCRIPT = PLUGIN .. "/bin/project-spaces-app"
+
+local KNOWN_APPS = {
+  -- T3 Code keeps its window's data in ~/.config/t3code-v2 and the rest,
+  -- threads included, in ~/.t3, which follows T3CODE_HOME. A copy starts with
+  -- your settings and keybindings, but none of your threads or sign-ins, and
+  -- leaves updating to the T3 Code you already had.
+  t3code = {
+    class = "com.t3tools.T3Code",
+    entries = { "t3code" },
+    data = { "~/.config/t3code-v2" },
+    homes = { T3CODE_HOME = "~/.t3" },
+    env = { T3CODE_DISABLE_AUTO_UPDATE = "1" },
+    seed = {
+      "~/.t3/userdata/settings.json",
+      "~/.t3/userdata/client-settings.json",
+      "~/.t3/userdata/keybindings.json",
+      "~/.t3/userdata/keybindings-migrations",
+      "~/.t3/userdata/desktop-settings.json",
+      "~/.t3/userdata/cli-command-first-launch",
+      "~/.t3/userdata/themes",
+    },
+  },
+}
+
+local VARIABLE = "^[%a_][%w_]*$"
+local APP_ID = "^[%w][%w._-]*$"
+
+-- id -> recipe, with paths spelled out; the ones in KNOWN_APPS and spaces.lua.
+local recipes = {}
+
+local function expand(path)
+  if type(path) ~= "string" or path == "" or #path > 4096 or path:find("%c") then
+    return nil
+  elseif path:sub(1, 2) == "~/" then
+    return HOME .. path:sub(2)
+  elseif path:sub(1, 1) == "/" then
+    return path
+  end
+  return nil
+end
+
+local function recipe_of(spec, id)
+  if type(spec) ~= "table" or type(spec.class) ~= "string" or spec.class == "" then
+    return nil
+  end
+  local function list(value)
+    return type(value) == "table" and value or {}
+  end
+
+  local recipe = { class = spec.class, entries = {}, data = {}, homes = {}, env = {}, seed = {} }
+  for _, entry_id in ipairs(type(spec.entries) == "table" and spec.entries or { id }) do
+    if type(entry_id) == "string" and entry_id:match(APP_ID) then
+      recipe.entries[#recipe.entries + 1] = entry_id
+    end
+  end
+  for _, path in ipairs(list(spec.data)) do
+    recipe.data[#recipe.data + 1] = expand(path)
+  end
+  for variable, path in pairs(list(spec.homes)) do
+    if type(variable) == "string" and variable:match(VARIABLE) then
+      recipe.homes[variable] = expand(path)
+    end
+  end
+  for variable, value in pairs(list(spec.env)) do
+    if type(variable) == "string" and variable:match(VARIABLE) and type(value) == "string" and not value:find("%c") then
+      recipe.env[variable] = value
+    end
+  end
+  for _, path in ipairs(list(spec.seed)) do
+    recipe.seed[#recipe.seed + 1] = expand(path)
+  end
+  if #recipe.entries == 0 or (#recipe.data == 0 and next(recipe.homes) == nil) then
+    return nil
+  end
+  return recipe
+end
+
 -- Spaces named in ~/.config/omarchy-spaces/spaces.lua: the ones the switcher
--- shows, in that order, with the colour and icon their cards take. Any other
--- name still works as a space through o.spaces.switch, as a folder in ~/Work.
+-- shows, in that order, with the colour and icon their cards take, and the
+-- apps they have copies of. Any other name still works as a space through
+-- o.spaces.switch, as a folder in ~/Work.
 local function load_config()
   for _, space in pairs(state.spaces) do
     space.pinned = nil
     space.color = nil
     space.icon = nil
     space.image = nil
+    space.apps = nil
+  end
+  recipes = {}
+  for id, spec in pairs(KNOWN_APPS) do
+    recipes[id] = recipe_of(spec, id)
   end
 
   local chunk = loadfile(CONFIG_DIR .. "/spaces.lua", "t", {})
@@ -271,6 +385,51 @@ local function load_config()
     return
   end
 
+  local unknown, noted = {}, {}
+  local function note(name)
+    if not noted[name] then
+      noted[name] = true
+      unknown[#unknown + 1] = name
+    end
+  end
+
+  -- Recipes written out in spaces.lua first, so any project can name them,
+  -- whether in its own apps or in the apps at the top of the file.
+  local function collect(apps)
+    for _, app in ipairs(type(apps) == "table" and apps or {}) do
+      if type(app) == "table" then
+        local id = type(app.id) == "string" and app.id:match(APP_ID) and app.id
+        local recipe = id and recipe_of(app, id)
+        if recipe then
+          recipes[id] = recipe
+        else
+          note(tostring(app.id or app.class or "?"))
+        end
+      end
+    end
+  end
+  collect(list.apps)
+  for _, item in ipairs(list) do
+    if type(item) == "table" then
+      collect(item.apps)
+    end
+  end
+
+  local function ids_of(apps)
+    local ids = {}
+    for _, app in ipairs(apps) do
+      local id = type(app) == "table" and app.id or app
+      if type(id) == "string" and recipes[id] then
+        ids[#ids + 1] = id
+      elseif type(app) == "string" then
+        note(app)
+      end
+    end
+    return ids
+  end
+  -- The apps every project runs its own copy of, unless it lists its own.
+  local defaults = type(list.apps) == "table" and ids_of(list.apps) or {}
+
   for index, item in ipairs(list) do
     if type(item) == "table" and valid(item.name) then
       local dir = type(item.dir) == "string" and (item.dir:gsub("^~", HOME)) or nil
@@ -280,11 +439,41 @@ local function load_config()
       space.color = color_of(item.color)
       space.icon = icon_of(item.icon)
       space.image = image_of(item.image, space.dir)
+
+      -- Its own list replaces the one at the top; apps = {} keeps it on the
+      -- apps everywhere else shares.
+      local apps = { table.unpack(defaults) }
+      if item.apps ~= nil then
+        apps = type(item.apps) == "table" and ids_of(item.apps) or {}
+      end
+      space.apps = #apps > 0 and apps or nil
     end
+  end
+
+  if #unknown > 0 then
+    hl.exec_cmd(o.notify("Spaces: no recipe for " .. table.concat(unknown, ", ") .. "; see the README"))
   end
 end
 
 load_config()
+
+-- Tell bin/project-spaces-app which projects have copies of which apps, and
+-- have it point those apps' launcher entries at itself, or put them back.
+local function save_apps()
+  local spaces, used = {}, {}
+  for name, space in pairs(state.spaces) do
+    if space.pinned and space.apps then
+      spaces[name] = space.apps
+      for _, id in ipairs(space.apps) do
+        used[id] = recipes[id]
+      end
+    end
+  end
+  write(STATE_DIR .. "/apps.json", json({ recipes = used, spaces = spaces }) .. "\n")
+  hl.exec_cmd(o.shell_quote(APP_SCRIPT) .. " sync")
+end
+
+save_apps()
 
 -- Which spaces have workspaces right now.
 local function open_spaces()
@@ -454,10 +643,25 @@ fetch_animation()
 
 local switching = false
 
+-- While no monitor is connected Hyprland runs on a stand-in output, and it puts
+-- a monitor that has just arrived on a workspace of its own choosing. Until
+-- Omarchy has reconciled the monitors, what either shows is no switch of yours,
+-- and the space you were in is the one to come back to. `settled` holds the
+-- monitors as the last reconcile left them.
+local STAND_IN = "FALLBACK"
+local settled = {}
+for _, monitor in ipairs(monitors()) do
+  settled[monitor.name] = true
+end
+
+local function unsettled(monitor)
+  return not monitor or monitor.name == STAND_IN or (next(settled) ~= nil and not settled[monitor.name])
+end
+
 -- Keep state in step with what's on screen, however it got there: a key, a
 -- click in the bar, or a notification focusing a window in another space.
 local function sync()
-  if switching then
+  if switching or unsettled(hl.get_active_monitor()) then
     return
   end
 
@@ -791,10 +995,50 @@ local function place(workspace)
   return space_of(workspace) or ""
 end
 
+-- Where Project Spaces moved a window and why, newest last, so a window that
+-- turns up somewhere unexpected can be explained: placements.log in the state
+-- folder, and the one before it in placements.log.1.
+local PLACEMENTS = STATE_DIR .. "/placements.log"
+
+local function short(path)
+  if type(path) ~= "string" then
+    return "?"
+  elseif path == HOME or path:sub(1, #HOME + 1) == HOME .. "/" then
+    return "~" .. path:sub(#HOME + 1)
+  end
+  return path
+end
+
+local function log(line)
+  pcall(function()
+    local file = io.open(PLACEMENTS, "a")
+    if not file then
+      return
+    end
+    file:write(os.date("%Y-%m-%d %H:%M:%S") .. "  " .. line .. "\n")
+    local size = file:seek("end")
+    file:close()
+    if size and size > 65536 then
+      os.rename(PLACEMENTS, PLACEMENTS .. ".1")
+    end
+  end)
+end
+
+-- `from` is where the window was, read before it moved: a window always says
+-- where it is now.
+local function trace(window, from, target, why)
+  pcall(function()
+    local title = tostring(window.title or ""):gsub("%c", " "):sub(1, 60)
+    log(string.format("%s %q: %s -> %s, %s", tostring(window.class or "?"), title, bare(from or "?"), bare(target),
+      why or "?"))
+  end)
+end
+
 -- Move a window into the space in front of you, or home: onto the workspace
 -- you're on if that's empty, or else the first empty one there, taking you with
 -- it. Only with every slot taken does it join the workspace you're on.
 local function bring(window, monitor)
+  local from = window.workspace and window.workspace.name
   local workspace = monitor.active_workspace
   local name, number = space_of(workspace)
   local current = slot_of(number or workspace.id)
@@ -821,11 +1065,13 @@ local function bring(window, monitor)
 
   if not slot or target_of(slot) == here then
     hl.dispatch(hl.dsp.window.move({ workspace = here, follow = false, window = address }))
+    trace(window, from, here, "asked for here")
     return
   end
   sliding(slot > current, function()
     hl.dispatch(hl.dsp.window.move({ workspace = target_of(slot), follow = true, window = address }))
   end)
+  trace(window, from, target_of(slot), "asked for here")
 end
 
 -- The space a window is in, when that isn't where you are; nil otherwise.
@@ -841,27 +1087,340 @@ local function elsewhere(window, monitor)
   return there
 end
 
--- Hyprland reports the activation before it decides to focus, so the window
--- can still be brought here, or kept from taking focus this once.
-hl.on("window.urgent", function(window)
-  if switching then
-    return
-  end
-  local monitor = hl.get_active_monitor()
-  local there = elsewhere(window, monitor)
-  if not there then
-    return
-  end
+-- ---------------------------------------------------------------------------
+-- Windows open where they were started
+--
+-- Something you started and then left opens where you left it, as if you'd
+-- stayed, without taking focus: an app that a long command or an agent runs, or
+-- a dialog it shows. A new window's process is followed back to the window it
+-- was started from, a terminal or an app. A process that already has windows
+-- places its next one itself, as a browser opening a new window does.
+--
+-- A browser that a program drives, as agents' browser tools do, never opens
+-- where you're looking. It gets a workspace of its own in the agent's project,
+-- never takes focus or asks for attention, and keeps drawing out of sight, so
+-- the agent's screenshots still work.
 
-  if launched_at and os.time() - launched_at <= LAUNCH_SECONDS then
-    launched_at = nil
-    local ok, err = pcall(bring, window, monitor)
-    if not ok then
-      hl.exec_cmd(o.notify("Spaces: " .. tostring(err)))
+local function read(path)
+  local file = io.open(path, "rb")
+  if not file then
+    return nil
+  end
+  local data = file:read("a")
+  file:close()
+  return data
+end
+
+-- Flags a browser is started with when a program drives it: Playwright,
+-- Puppeteer, Selenium and agents' browser tools each use one of them.
+local DRIVEN = {
+  "\0--remote-debugging-pipe", "\0--remote-debugging-port", "\0--enable-automation\0",
+  "\0-marionette\0", "\0--marionette\0", "\0-juggler-pipe\0", "\0-juggler\0",
+}
+
+local function driven(pid)
+  local cmdline = type(pid) == "number" and pid > 0 and read("/proc/" .. pid .. "/cmdline")
+  if not cmdline then
+    return false
+  end
+  cmdline = "\0" .. cmdline
+  for _, flag in ipairs(DRIVEN) do
+    if cmdline:find(flag, 1, true) then
+      return true
     end
-    return
+  end
+  return false
+end
+
+-- Servers that run terminal panes apart from any window: a process started in
+-- a pane has no window above it to go by.
+local HOSTS = { herdr = true, ["tmux: server"] = true, zellij = true, SCREEN = true }
+
+local function recency(window)
+  local id = window.focus_history_id
+  return (type(id) == "number" and id >= 0) and id or math.huge
+end
+
+-- The window a process was started from: the nearest process above it with a
+-- window, and of that process's windows the one used last. Also whether a
+-- pane's server came first.
+local function origin_of(pid, windows)
+  local owners = {}
+  for _, window in ipairs(windows) do
+    local owner = window.pid and owners[window.pid]
+    if window.pid and (not owner or recency(window) < recency(owner)) then
+      owners[window.pid] = window
+    end
   end
 
+  local current = pid
+  for _ = 1, 64 do
+    local status = read("/proc/" .. current .. "/status")
+    local parent = status and tonumber(status:match("\nPPid:%s*(%d+)"))
+    if not parent or parent <= 1 then
+      return nil, false
+    end
+    if owners[parent] then
+      return owners[parent], false
+    end
+    local comm = read("/proc/" .. parent .. "/comm")
+    if comm and HOSTS[(comm:gsub("%s+$", ""))] then
+      return nil, true
+    end
+    current = parent
+  end
+  return nil, false
+end
+
+-- The folder a process was started in, as the shell or program that started it
+-- said.
+local function folder_of(pid)
+  local environ = read("/proc/" .. pid .. "/environ")
+  return environ and ("\0" .. environ):match("\0PWD=([^\0]+)")
+end
+
+-- A path with its "." and ".." steps taken.
+local function tidy(path)
+  local parts = {}
+  for part in path:gmatch("[^/]+") do
+    if part == ".." then
+      parts[#parts] = nil
+    elseif part ~= "." then
+      parts[#parts + 1] = part
+    end
+  end
+  return "/" .. table.concat(parts, "/")
+end
+
+-- A folder in a git worktree checked out away from its repository, as T3 Code
+-- checks out a thread's own branch under ~/.t3/worktrees, stands for the same
+-- folder in the repository's own checkout.
+local function checkout_of(dir)
+  local path = dir
+  while path do
+    local file = io.open(path .. "/.git", "rb")
+    if file then
+      local text = file:read("a")
+      file:close()
+      local gitdir = text and text:match("^gitdir:%s*(.-)%s*$")
+      if gitdir and gitdir ~= "" then
+        if gitdir:sub(1, 1) ~= "/" then
+          gitdir = tidy(path .. "/" .. gitdir)
+        end
+        local main = gitdir:match("^(.+)/%.git/worktrees/[^/]+/*$")
+        if main then
+          return main .. dir:sub(#path + 1)
+        end
+      end
+      return dir
+    end
+    path = path:match("^(.+)/[^/]*$")
+  end
+  return dir
+end
+
+-- The listed space whose folder a process runs in, the innermost one. A space
+-- whose folder is home itself doesn't count, since everything is in there.
+local function folder_space(pid)
+  local dir = folder_of(pid)
+  if not dir then
+    return nil
+  end
+  dir = checkout_of(dir)
+  local best, length = nil, 0
+  for name, space in pairs(state.spaces) do
+    local root = space.pinned and space.dir
+    if root and root ~= HOME and #root > length and (dir == root or dir:sub(1, #root + 1) == root .. "/") then
+      best, length = name, #root
+    end
+  end
+  return best
+end
+
+local function on_screen()
+  local shown = {}
+  for _, monitor in ipairs(hl.get_monitors()) do
+    if monitor.active_workspace then
+      shown[monitor.active_workspace.id] = true
+    end
+    if monitor.active_special_workspace then
+      shown[monitor.active_special_workspace.id] = true
+    end
+  end
+  return shown
+end
+
+-- A workspace as Hyprland takes it in a dispatch.
+local function selector_of(workspace)
+  if workspace.special then
+    return bare(workspace.name)
+  end
+  return workspace.id < 0 and ("name:" .. bare(workspace.name)) or tostring(workspace.id)
+end
+
+-- The first empty workspace of a space, or of home (""), on a monitor, other
+-- than one on screen.
+local function free_workspace(name, monitor, shown)
+  for slot = 1, SLOTS do
+    local target = name ~= "" and selector(name, monitor, slot) or tostring(o.workspaces.workspace_id(monitor, slot))
+    local existing = hl.get_workspace(target)
+    if not existing or ((existing.windows or 0) == 0 and not shown[existing.id]) then
+      return target
+    end
+  end
+  return nil
+end
+
+-- The space and app bin/project-spaces-app started a process as a copy for. It
+-- leaves a record for its own process, which becomes the app, with the
+-- process's start time, so a reused pid doesn't count.
+local function recorded(pid)
+  if type(pid) ~= "number" or pid <= 1 then
+    return nil
+  end
+  local record = read(STATE_DIR .. "/copies/" .. pid)
+  local space, app, start = nil, nil, nil
+  if record then
+    space, app, start = record:match("^([^\t\n]+)\t([^\t\n]+)\t(%d+)")
+  end
+  if not space then
+    return nil
+  end
+  local stat = read("/proc/" .. pid .. "/stat")
+  local count, field = 0, nil
+  for value in ((stat and stat:match("^.*%) (.*)$")) or ""):gmatch("%S+") do
+    count = count + 1
+    if count == 20 then
+      field = value
+      break
+    end
+  end
+  if field ~= start then
+    return nil
+  end
+  return space, app
+end
+
+-- The space and app of the project's copy a window belongs to: the copy's own
+-- process, or a process it started that has the app's class, so what the
+-- copy's programs open, such as an agent's browser, doesn't count.
+local function copy_of(window)
+  if not window or type(window.pid) ~= "number" then
+    return nil
+  end
+  local space, app = recorded(window.pid)
+  local own = space ~= nil
+  local pid = window.pid
+  for _ = 1, 8 do
+    if space then
+      break
+    end
+    local status = read("/proc/" .. pid .. "/status")
+    pid = status and tonumber(status:match("\nPPid:%s*(%d+)"))
+    if not pid or pid <= 1 then
+      break
+    end
+    space, app = recorded(pid)
+  end
+
+  local recipe = app and recipes[app]
+  if space and valid(space) and recipe and (own or window.class == recipe.class) then
+    return space, app
+  end
+  return nil
+end
+
+local function has_copy(name, app)
+  local space = name and state.spaces[name]
+  if not (space and space.pinned and space.apps) then
+    return false
+  end
+  for _, id in ipairs(space.apps) do
+    if id == app then
+      return true
+    end
+  end
+  return false
+end
+
+-- The app a window is, when some project has a copy of it.
+local function app_of(window)
+  local space, app = copy_of(window)
+  if space then
+    return app
+  end
+  for id, recipe in pairs(recipes) do
+    if window and window.class == recipe.class then
+      for name in pairs(state.spaces) do
+        if has_copy(name, id) then
+          return id
+        end
+      end
+    end
+  end
+  return nil
+end
+
+-- What asking for an app should get you where you are, when a project has a
+-- copy of it: the copy of the project you're in, if it has one, or else the
+-- app as you started it, which everywhere else shares. Returns the app, where
+-- the window you want belongs (a space, or "" for the shared one) and that
+-- window, if it's open; nil for an app without copies.
+local function route(window, monitor)
+  local app = app_of(window)
+  local here = app and place(monitor.active_workspace)
+  if not here then
+    return nil
+  end
+  local wanted = has_copy(here, app) and here or ""
+  local class = recipes[app].class
+  local best = nil
+  for _, other in ipairs(hl.get_windows()) do
+    if other.workspace and (other.class == class or other.address == window.address)
+        and (copy_of(other) or "") == wanted then
+      if other.address == window.address then
+        return app, wanted, other
+      end
+      if not best or recency(other) < recency(best) then
+        best = other
+      end
+    end
+  end
+  return app, wanted, best
+end
+
+local function start(app, space)
+  hl.exec_cmd("setsid uwsm-app -- " .. o.shell_quote(APP_SCRIPT) .. " --space " .. o.shell_quote(space)
+    .. " " .. o.shell_quote(app))
+end
+
+-- Answer a request for a window that's in another space: bring it here, or, for
+-- an app a project has a copy of, bring or start the one that belongs here.
+-- Returns the window to focus, or nil while one starts.
+local function serve(window, monitor)
+  local app, wanted, target = route(window, monitor)
+  if not app then
+    bring(window, monitor)
+    return window
+  end
+  if not target then
+    start(app, wanted)
+    return nil
+  end
+  if elsewhere(target, monitor) then
+    bring(target, monitor)
+  end
+  return target
+end
+
+-- Hyprland's own focus dispatcher. Focusing a window through Lua is wrapped
+-- further down, once: a reload finds the original under the wrapper it left.
+local wrapped = rawget(_G, "__project_spaces_focus") or setmetatable({}, { __mode = "k" })
+rawset(_G, "__project_spaces_focus", wrapped)
+local focus = wrapped[hl.dsp.focus] or hl.dsp.focus
+
+-- Keep a window from taking focus when it activates this once.
+local function hold(window)
   local address = "address:" .. window.address
   hl.dispatch(hl.dsp.window.set_prop({ prop = "focus_on_activate", value = "0", window = address }))
   hl.timer(function()
@@ -869,6 +1428,204 @@ hl.on("window.urgent", function(window)
       hl.dispatch(hl.dsp.window.set_prop({ prop = "focus_on_activate", value = "unset", window = address }))
     end
   end, { type = "oneshot", timeout = 1 })
+end
+
+-- The project an agent's browser belongs to: for an agent in a project's own
+-- copy of an app, that project, and otherwise the project whose folder the
+-- agent works in. One working outside every project's folder belongs to none,
+-- and its browser goes home, even when a window in a project started it: a
+-- terminal you took to another folder, or the app everywhere else shares,
+-- which runs every project's threads. Only a project whose folder is home
+-- itself, and so takes in everything, keeps one started there.
+local function agent_space(window, origin)
+  local own = origin and copy_of(origin)
+  if own then
+    return own
+  end
+  local name = folder_space(window.pid)
+  if name then
+    return name
+  end
+  local there = origin and not app_of(origin) and place(origin.workspace)
+  local space = there and state.spaces[there]
+  if space and space.dir == HOME then
+    return there
+  end
+  return ""
+end
+
+-- Where a new window that opened in front of you belongs instead: a workspace
+-- and why, or nil to leave it.
+local function destination(window, agent, shown)
+  -- A project's copy opens in its project, on the workspace you were last on
+  -- there.
+  local own = copy_of(window)
+  if own then
+    if place(window.workspace) == own then
+      return nil
+    end
+    local monitor = hl.get_active_monitor()
+    local space = state.spaces[own]
+    return selector(own, monitor, (space and space.slots and space.slots[monitor.name]) or 1), "its project's own copy"
+  end
+
+  local windows = hl.get_windows()
+  local siblings = {}
+  for _, other in ipairs(windows) do
+    if other.pid == window.pid and other.address ~= window.address and other.workspace then
+      siblings[#siblings + 1] = other
+    end
+  end
+
+  if agent then
+    -- With the browser's other windows, unless you're looking at one of them;
+    -- else on a workspace of its own where the agent is.
+    local latest = nil
+    for _, other in ipairs(siblings) do
+      if shown[other.workspace.id] then
+        return nil
+      end
+      if not latest or recency(other) < recency(latest) then
+        latest = other
+      end
+    end
+    if latest then
+      return selector_of(latest.workspace), "an agent's browser, with its other windows"
+    end
+
+    local origin = origin_of(window.pid, windows)
+    local monitor = (origin and origin.monitor) or hl.get_active_monitor()
+    return free_workspace(agent_space(window, origin), monitor, shown),
+      "an agent's browser, working in " .. short(folder_of(window.pid))
+  end
+
+  if #siblings > 0 then
+    return nil
+  end
+  local origin, hosted = origin_of(window.pid, windows)
+  if origin then
+    if origin.workspace and not shown[origin.workspace.id] then
+      return selector_of(origin.workspace), "started from " .. tostring(origin.class or "a window") .. " there"
+    end
+    return nil
+  end
+
+  -- Started in a pane: the space its folder belongs to, on the workspace you
+  -- were last on there.
+  if hosted then
+    local name = folder_space(window.pid)
+    local monitor = hl.get_active_monitor()
+    if name and name ~= place(monitor.active_workspace) then
+      local space = state.spaces[name]
+      return selector(name, monitor, (space.slots and space.slots[monitor.name]) or 1),
+        "started in a terminal pane in " .. short(folder_of(window.pid))
+    end
+  end
+  return nil
+end
+
+local warned = false
+
+-- Hyprland announces a new window before it decides on focus, so it can still
+-- go somewhere else without taking focus.
+hl.on("window.open", function(window)
+  if not window or type(window.pid) ~= "number" or window.pid <= 0 then
+    return
+  end
+
+  local ok, err = pcall(function()
+    local address = "address:" .. window.address
+    local function prop(name, value)
+      hl.dispatch(hl.dsp.window.set_prop({ prop = name, value = value, window = address }))
+    end
+
+    local agent = driven(window.pid)
+    if agent then
+      prop("focus_on_activate", "0")
+      prop("render_unfocused", "1")
+    end
+
+    -- Only a window opening in front of you: a rule may have put it elsewhere.
+    local shown = on_screen()
+    local workspace = window.workspace
+    if not workspace or not shown[workspace.id] then
+      return
+    end
+    local target, why = destination(window, agent, shown)
+    if not target and not agent then
+      return
+    end
+
+    prop("no_focus", "1")
+    -- Hyprland hides a window that opens under a fullscreen one, wherever it
+    -- goes next, until it moves again.
+    local hidden = target and workspace.has_fullscreen and not window.floating
+    if target then
+      prop("no_anim", "1")
+      hl.dispatch(hl.dsp.window.move({ workspace = target, follow = false, window = address }))
+      trace(window, workspace.name, target, why)
+    end
+
+    hl.timer(function()
+      local placed = hl.get_window(address)
+      if not placed then
+        return
+      end
+      if hidden and placed.workspace then
+        local there = selector_of(placed.workspace)
+        hl.dispatch(hl.dsp.window.move({ workspace = "special:spaces-settle", follow = false, window = address }))
+        hl.dispatch(hl.dsp.window.move({ workspace = there, follow = false, window = address }))
+      end
+      prop("no_focus", "unset")
+      if target then
+        prop("no_anim", "unset")
+      end
+    end, { type = "oneshot", timeout = 1 })
+  end)
+
+  if not ok and not warned then
+    warned = true
+    hl.exec_cmd(o.notify("Spaces: " .. tostring(err)))
+  end
+end)
+
+-- Hyprland reports the activation before it decides to focus, so the window
+-- can still be brought here, or kept from taking focus this once.
+hl.on("window.urgent", function(window)
+  -- A browser an agent drives never takes focus or asks for attention.
+  if window and driven(window.pid) then
+    hl.dispatch(hl.dsp.window.set_prop({ prop = "focus_on_activate", value = "0", window = "address:" .. window.address }))
+    return
+  end
+  local monitor = hl.get_active_monitor()
+  if switching or unsettled(monitor) then
+    return
+  end
+  local there = elsewhere(window, monitor)
+  if not there then
+    return
+  end
+
+  -- A project's copy never leaves its project, so it isn't what you just asked
+  -- for here.
+  if launched_at and os.time() - launched_at <= LAUNCH_SECONDS and not copy_of(window) then
+    launched_at = nil
+    local ok, err = pcall(function()
+      local target = serve(window, monitor)
+      if not target or target.address ~= window.address then
+        hold(window)
+        if target then
+          hl.dispatch(focus({ window = "address:" .. target.address }))
+        end
+      end
+    end)
+    if not ok then
+      hl.exec_cmd(o.notify("Spaces: " .. tostring(err)))
+    end
+    return
+  end
+
+  hold(window)
 
   if not state.attention[there] then
     state.attention[there] = true
@@ -877,70 +1634,322 @@ hl.on("window.urgent", function(window)
 end)
 
 -- Focusing a window through Lua, as Omarchy's launch-or-focus keys, the dock
--- and scripts do, brings the window here first. Wrapped once: a reload finds
--- the original under the wrapper it left.
-local wrapped = rawget(_G, "__project_spaces_focus") or setmetatable({}, { __mode = "k" })
-rawset(_G, "__project_spaces_focus", wrapped)
-local focus = wrapped[hl.dsp.focus] or hl.dsp.focus
+-- and scripts do, brings the window here first, or, for an app a project has
+-- a copy of, the one that belongs here. Not while monitors come and go:
+-- Omarchy then focuses the window you were on again, wherever it is.
 local function focus_here(args)
   if not switching and type(args) == "table" and type(args.window) == "string" then
-    pcall(function()
+    local ok, instead = pcall(function()
       local monitor = hl.get_active_monitor()
       local window = hl.get_window(args.window)
-      if elsewhere(window, monitor) then
-        bring(window, monitor)
+      if unsettled(monitor) or not elsewhere(window, monitor) then
+        return nil
       end
+      local target = serve(window, monitor)
+      if not target then
+        return { monitor = monitor.name }
+      elseif target.address ~= window.address then
+        return { window = "address:" .. target.address }
+      end
+      return nil
     end)
+    if ok and instead then
+      args = instead
+    end
   end
   return focus(args)
 end
 wrapped[focus_here] = focus
 hl.dsp.focus = focus_here
 
--- Omarchy puts every monitor back on a numbered workspace of its own whenever it
--- reconciles them, which includes every config reload. Put a monitor that was
--- showing a space back on it afterwards. The events call through o.workspaces,
--- so wrapping the function here reaches them.
+-- ---------------------------------------------------------------------------
+-- Monitors coming and going
+--
+-- Omarchy gives each monitor a block of ten workspace numbers. When a monitor
+-- is unplugged, Hyprland moves its workspaces to another, and Omarchy
+-- renumbers the numbered ones into that monitor's block, after its own,
+-- remembering where each came from so it goes back under its old number when
+-- that monitor returns (default/hypr/monitor-workspaces.lua). A space's
+-- workspaces carry their number in their name, which Omarchy leaves alone, so
+-- they kept the unplugged monitor's numbers: the bar listed them after the
+-- monitor's own, numbered 1, 2, 3 a second time, and Super + 1 went to an
+-- empty workspace instead of them. They now do as the numbered ones do,
+-- renamed rather than renumbered. state.merged remembers where each came
+-- from: its name there, that monitor's block, its id, which a rename keeps,
+-- and the Hyprland session, since ids start over in the next one.
+
+local SESSION = os.getenv("HYPRLAND_INSTANCE_SIGNATURE") or ""
+
+local function number_block(number)
+  return (number - 1) // SLOTS
+end
+
+-- The plugged-in monitor whose block this is.
+local function owner(block, list)
+  for _, monitor in ipairs(list) do
+    if block_of(monitor) == block then
+      return monitor
+    end
+  end
+  return nil
+end
+
+local function workspace_by_id(id)
+  for _, workspace in ipairs(hl.get_workspaces()) do
+    if workspace.id == id then
+      return workspace
+    end
+  end
+  return nil
+end
+
+local function free(name)
+  return hl.get_workspace("name:" .. name) == nil
+end
+
+-- Rename a space's workspace, carrying where it came from with it.
+local function rename(workspace, name, why)
+  local old = bare(workspace.name)
+  hl.dispatch(hl.dsp.workspace.rename({ workspace = "name:" .. old, name = name }))
+  state.merged[name] = state.merged[old]
+  state.merged[old] = nil
+  log(string.format("workspace %s -> %s, %s", old, name, why))
+end
+
+-- A space's workspace in a block: under its own slot there when that's free,
+-- else the first free one. Nil when all ten are taken.
+local function adopted(space, number, block)
+  local own = space .. ":" .. (block * SLOTS + slot_of(number))
+  if free(own) then
+    return own
+  end
+  for slot = 1, SLOTS do
+    local name = space .. ":" .. (block * SLOTS + slot)
+    if free(name) then
+      return name
+    end
+  end
+  return nil
+end
+
+-- One past the highest a space has in a block, as Omarchy appends an unplugged
+-- monitor's workspaces after another's, or any free one when the last is taken.
+local function appended(space, block)
+  local highest = block * SLOTS
+  for _, workspace in ipairs(hl.get_workspaces()) do
+    local name, number = space_of(workspace)
+    if name == space and number_block(number) == block and number > highest then
+      highest = number
+    end
+  end
+  if highest < block * SLOTS + SLOTS then
+    return space .. ":" .. (highest + 1)
+  end
+  return adopted(space, highest, block)
+end
+
+-- After Omarchy has reconciled the numbered workspaces: a space's workspaces
+-- go back to their monitor when it returns, one on a plugged-in monitor other
+-- than its own goes to its own or joins the block it's on, and one whose
+-- monitor is unplugged joins the block of the monitor it waits on.
+local function arrange(added, gone)
+  local list, blocks = {}, {}
+  for _, monitor in ipairs(monitors()) do
+    if monitor.name ~= gone then
+      list[#list + 1] = monitor
+      blocks[monitor.name] = block_of(monitor)
+    end
+  end
+  if #list == 0 then
+    return
+  end
+
+  -- Back to their own monitor, under their old names when those are free. A
+  -- record whose workspace has gone, or that a past session left, goes.
+  local names = {}
+  for name in pairs(state.merged) do
+    names[#names + 1] = name
+  end
+  table.sort(names)
+  for _, name in ipairs(names) do
+    local origin = state.merged[name]
+    local workspace = hl.get_workspace("name:" .. name)
+    if type(origin) ~= "table" or origin.session ~= SESSION or not workspace or workspace.id ~= origin.id
+      or not space_of(workspace) then
+      state.merged[name] = nil
+    else
+      local monitor = owner(origin.block, list)
+      if monitor then
+        state.merged[name] = nil
+        if not workspace.monitor or workspace.monitor.name ~= monitor.name then
+          hl.dispatch(hl.dsp.workspace.move({ workspace = "name:" .. name, monitor = monitor.name }))
+        end
+        local space, number = space_of(workspace)
+        local was_space, was = tostring(origin.name):match("^(.+):(%d+)$")
+        if was_space == space and number_block(tonumber(was)) == blocks[monitor.name] and free(origin.name) then
+          rename(workspace, origin.name, "its monitor is back")
+        elseif number_block(number) ~= blocks[monitor.name] then
+          local target = adopted(space, number, blocks[monitor.name])
+          if target then
+            rename(workspace, target, "its monitor is back")
+          end
+        end
+      end
+    end
+  end
+
+  -- On a plugged-in monitor other than its own: back to its own when a monitor
+  -- has just arrived, as that is one returning to what an unplug left
+  -- elsewhere, and otherwise into the block of the monitor it's on, so its
+  -- windows don't jump screens. An empty one is left to go away.
+  for _, workspace in ipairs(hl.get_workspaces()) do
+    local space, number = space_of(workspace)
+    if space and (workspace.windows or 0) > 0 and workspace.monitor then
+      local home = owner(number_block(number), list)
+      if home and home.name ~= workspace.monitor.name then
+        local here = blocks[workspace.monitor.name]
+        local target = not added and here and adopted(space, number, here)
+        if target then
+          rename(workspace, target, "it was moved to " .. workspace.monitor.name)
+        else
+          local name = bare(workspace.name)
+          hl.dispatch(hl.dsp.workspace.move({ workspace = "name:" .. name, monitor = home.name }))
+          log(string.format("workspace %s -> %s, its monitor is back", name, home.name))
+        end
+      end
+    end
+  end
+
+  -- Whose monitor is unplugged: into the block of the monitor it waits on,
+  -- after the space's own there, remembering where it came from. One with no
+  -- room left stays a visitor.
+  local guests = {}
+  for _, workspace in ipairs(hl.get_workspaces()) do
+    local space, number = space_of(workspace)
+    if space and (workspace.windows or 0) > 0 and workspace.monitor and blocks[workspace.monitor.name]
+      and not owner(number_block(number), list) then
+      guests[#guests + 1] = { workspace = workspace, space = space, number = number }
+    end
+  end
+  table.sort(guests, function(left, right)
+    if left.number ~= right.number then
+      return left.number < right.number
+    end
+    return left.space < right.space
+  end)
+  for _, guest in ipairs(guests) do
+    local old = bare(guest.workspace.name)
+    local target = appended(guest.space, blocks[guest.workspace.monitor.name])
+    if target then
+      -- One merged before keeps the monitor it first came from.
+      if not state.merged[old] then
+        state.merged[old] = {
+          name = old, block = number_block(guest.number), id = guest.workspace.id, session = SESSION,
+        }
+      end
+      rename(guest.workspace, target, "its monitor was unplugged")
+    end
+  end
+
+  save()
+end
+
+-- What a monitor shows once Omarchy has reconciled it: what it showed of a
+-- space before, wherever a rename left that, or the space you're in when it
+-- has just arrived or what it showed went elsewhere. Nil to leave it.
+local function view_of(monitor, before, fresh, wanted)
+  local showing = monitor.active_workspace
+  local view = before and workspace_by_id(before)
+  if view and view.monitor and view.monitor.name == monitor.name then
+    if showing and showing.id == view.id then
+      return nil
+    end
+    return "name:" .. bare(view.name)
+  end
+  if wanted == "" or not (before or fresh) or place(showing) == wanted then
+    return nil
+  end
+  local space = state.spaces[wanted]
+  return selector(wanted, monitor, (space and space.slots and space.slots[monitor.name]) or 1)
+end
+
+local arrange_warned = false
+
+-- Omarchy reconciles the monitors whenever one comes or goes, and on every
+-- config reload: it puts each on a numbered workspace of its own and focuses
+-- the window you were on again. Neither is you going home or asking for that
+-- window, so nothing here takes it as such. Afterwards the space's workspaces
+-- are arranged, and each monitor goes back to what it showed of a space. The
+-- events call through o.workspaces, so wrapping the function here reaches them.
 local reconcile = o.workspaces.reconcile
 o.workspaces.reconcile = function(added, gone)
   local views = {}
   for _, monitor in ipairs(hl.get_monitors()) do
     if monitor.name ~= gone and space_of(monitor.active_workspace) then
-      views[monitor.name] = "name:" .. bare(monitor.active_workspace.name)
+      views[monitor.name] = monitor.active_workspace.id
     end
   end
   local focused = hl.get_active_monitor()
+  local wanted = valid(state.current) and state.current or ""
+  local before = settled
 
-  -- Reconciling puts each monitor on a numbered workspace for a moment. While a
-  -- space is on screen that is no visit home, so it isn't tracked: otherwise it
-  -- would become home's workspace, and the space we're in the previous one.
-  if next(views) ~= nil then
-    switching = true
-  end
-  local ok, err = pcall(reconcile, added, gone)
-
-  local restored = false
   switching = true
+  local ok, err = pcall(reconcile, added, gone)
+  local arranged, problem = pcall(arrange, added, gone)
+
   pcall(function()
-    for name, target in pairs(views) do
-      local monitor = hl.get_monitor(name)
-      if monitor and (not monitor.active_workspace or "name:" .. bare(monitor.active_workspace.name) ~= target) then
-        show(monitor, target)
-        restored = true
+    -- The window you were on, which Omarchy focused again, stays in view.
+    local window = hl.get_active_window()
+    local kept = wanted ~= "" and window and window.workspace and place(window.workspace) == wanted
+      and window.workspace.id
+    local restored = false
+    for _, monitor in ipairs(monitors()) do
+      local showing = monitor.active_workspace
+      if monitor.name ~= gone and monitor.name ~= STAND_IN and not (kept and showing and showing.id == kept) then
+        local target = view_of(monitor, views[monitor.name], not before[monitor.name], wanted)
+        if target then
+          show(monitor, target)
+          restored = true
+        end
       end
     end
-    if restored and focused and hl.get_monitor(focused.name) then
+    if restored and focused and focused.name ~= gone and focused.name ~= STAND_IN and hl.get_monitor(focused.name) then
       hl.dispatch(hl.dsp.focus({ monitor = focused.name }))
     end
   end)
-  switching = false
 
+  settled = {}
+  for _, monitor in ipairs(monitors()) do
+    if monitor.name ~= gone then
+      settled[monitor.name] = true
+    end
+  end
+  switching = false
+  sync()
+
+  if not arranged and not arrange_warned then
+    arrange_warned = true
+    hl.exec_cmd(o.notify("Spaces: " .. tostring(problem)))
+  end
   if not ok then
     error(err, 0)
   end
 end
 
 M.state = state
+
+-- What a window counts as, for checking from outside: the space and app of a
+-- project's copy, and what asking for its app gets you where you are (the app,
+-- the space it should come from, "" for the shared one, and the window).
+function M.copy_of(address)
+  return copy_of(hl.get_window(address))
+end
+
+function M.route(address)
+  local app, wanted, target = route(hl.get_window(address), hl.get_active_monitor())
+  return app, wanted, target and target.address
+end
+
 o.spaces = M
 
 -- ---------------------------------------------------------------------------

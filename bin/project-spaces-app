@@ -1,0 +1,390 @@
+#!/bin/bash
+# Project Spaces: give a project its own copy of an app.
+# https://github.com/mikailbayram/omarchy-project-spaces
+#
+# A project that lists an app under `apps` in ~/.config/omarchy-spaces/spaces.lua
+# runs its own copy of that app, with its own data. Project Spaces points the
+# app's launcher entry here, so starting the app inside that project starts the
+# project's copy. The copy finds the project's data in the app's usual folders,
+# so it doesn't hand over to a copy already running elsewhere. Anywhere else,
+# the app starts as it always did.
+#
+#   project-spaces-app [--space NAME] [--dry-run] APP [-- COMMAND...]
+#       Start APP. In a project that lists APP, start that project's copy;
+#       anywhere else, run COMMAND as it is. The project is NAME, or else the
+#       one on screen; --space "" means none. Without COMMAND, the command in
+#       APP's launcher entry runs. --dry-run prints what would run and changes
+#       nothing.
+#   project-spaces-app sync
+#       Point the launcher entry of every app a project lists here, and put back
+#       the entries of apps no project lists any more. Project Spaces runs this
+#       whenever Hyprland loads its config.
+#
+# Each copy keeps its data in ~/.local/share/omarchy-spaces/apps/APP/PROJECT,
+# where PROJECT has "-" for spaces and other unusual characters.
+# Data the app keeps in a folder under ~/.config, ~/.cache, ~/.local/share or
+# ~/.local/state is swapped in through XDG_CONFIG_HOME and the others. The copy
+# gets a stand-in folder that links back to everything else in the real one, so
+# the programs it starts still find their own settings. A folder the app keeps
+# elsewhere in your home has to move with a variable of the app's own, such as
+# T3CODE_HOME for ~/.t3.
+
+set -u
+
+say() { printf 'project-spaces-app: %s\n' "$*" >&2; }
+
+# The real XDG folders, even when this runs inside a copy, where some of them
+# are stand-ins.
+real_base() {
+  local value=${!1:-}
+  case $value in
+    "" | */omarchy-spaces/apps/*) printf '%s' "$2" ;;
+    *) printf '%s' "$value" ;;
+  esac
+}
+config_home=$(real_base XDG_CONFIG_HOME "$HOME/.config")
+cache_home=$(real_base XDG_CACHE_HOME "$HOME/.cache")
+data_home=$(real_base XDG_DATA_HOME "$HOME/.local/share")
+state_home=$(real_base XDG_STATE_HOME "$HOME/.local/state")
+
+data_root=$data_home/omarchy-spaces/apps
+state_dir=$state_home/omarchy-spaces
+apps_file=$state_dir/apps.json
+state_file=$state_dir/state.json
+self=$(readlink -f -- "$0")
+
+# ---------------------------------------------------------------------------
+# Projects and apps, as Project Spaces last wrote them
+
+recipe() { jq -ce --arg app "$1" '.recipes[$app] // empty' "$apps_file" 2>/dev/null; }
+
+lists() {
+  jq -e --arg space "$1" --arg app "$2" '(.spaces[$space] // []) | index($app) != null' "$apps_file" >/dev/null 2>&1
+}
+
+space_on_screen() {
+  local name
+  name=$(hyprctl -j activeworkspace 2>/dev/null | jq -r '.name // empty' 2>/dev/null)
+  name=${name#name:}
+  if [[ $name =~ ^(.+):[0-9]+$ ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  fi
+}
+
+space_dir() { jq -r --arg space "$1" '.spaces[$space].dir // empty' "$state_file" 2>/dev/null; }
+
+# ---------------------------------------------------------------------------
+# Launcher entries
+
+# The entry an id names, the user's own first, as launchers look it up.
+entry_file() {
+  local dir IFS=:
+  for dir in "$data_home" ${XDG_DATA_DIRS:-/usr/local/share:/usr/share}; do
+    if [ -f "$dir/applications/$1.desktop" ]; then
+      printf '%s\n' "$dir/applications/$1.desktop"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# A key of an entry's [Desktop Entry] group.
+entry_key() {
+  awk -v key="$2" '
+    /^\[/ { group = $0; next }
+    group == "[Desktop Entry]" && index($0, key "=") == 1 { print substr($0, length(key) + 2); exit }
+  ' "$1"
+}
+
+# The app's own command line, from the first of its entries that has one.
+entry_command() {
+  local id file line
+  for id in $(jq -r --arg app "$1" '(.recipes[$app].entries // [$app])[]' "$apps_file" 2>/dev/null || printf '%s\n' "$1"); do
+    file=$(entry_file "$id") || continue
+    line=$(entry_key "$file" X-Project-Spaces-Exec)
+    [ -n "$line" ] || line=$(entry_key "$file" Exec)
+    if [ -n "$line" ]; then
+      printf '%s' "$line"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Point an entry here. The original command stays in the entry, and the new one
+# falls back to it if Project Spaces is ever removed.
+point() {
+  local id=$1 app=$2 file target exec line
+  file=$(entry_file "$id") || return 0
+  [ "$(entry_key "$file" X-Project-Spaces-App)" = "$app" ] && return 0
+  exec=$(entry_key "$file" Exec)
+  [ -n "$exec" ] || return 0
+
+  target=$data_home/applications/$id.desktop
+  local copied=""
+  if [ "$file" != "$target" ]; then
+    mkdir -p "${target%/*}" && cp -- "$file" "$target" || return 1
+    copied="X-Project-Spaces-Copied=true"
+  fi
+
+  line="sh -c 'w=\"$self\"; if [ -x \"\$w\" ]; then exec \"\$w\" $app -- \"\$@\"; fi; exec \"\$@\"' project-spaces $exec"
+  NEW=$line ORIGINAL=$exec APP=$app COPIED=$copied awk '
+    /^\[/ { group = $0 }
+    group == "[Desktop Entry]" && /^Exec=/ && !done {
+      print "Exec=" ENVIRON["NEW"]
+      print "X-Project-Spaces-App=" ENVIRON["APP"]
+      print "X-Project-Spaces-Exec=" ENVIRON["ORIGINAL"]
+      if (ENVIRON["COPIED"] != "") print ENVIRON["COPIED"]
+      done = 1
+      next
+    }
+    { print }
+  ' "$target" >"$target.project-spaces" && mv -- "$target.project-spaces" "$target"
+}
+
+# Put an entry back as it was.
+restore() {
+  local file=$1 original
+  original=$(entry_key "$file" X-Project-Spaces-Exec)
+  [ -n "$original" ] || return 0
+  if [ "$(entry_key "$file" X-Project-Spaces-Copied)" = "true" ]; then
+    rm -f -- "$file"
+    return
+  fi
+  ORIGINAL=$original awk '
+    /^\[/ { group = $0 }
+    group == "[Desktop Entry]" && /^X-Project-Spaces-(App|Exec|Copied)=/ { next }
+    group == "[Desktop Entry]" && /^Exec=/ && !done { print "Exec=" ENVIRON["ORIGINAL"]; done = 1; next }
+    { print }
+  ' "$file" >"$file.project-spaces" && mv -- "$file.project-spaces" "$file"
+}
+
+sync_entries() {
+  local listed="" app id file
+  if [ -f "$apps_file" ]; then
+    listed=$(jq -r '[.spaces[]?[]?] | unique | .[]' "$apps_file" 2>/dev/null)
+  fi
+  for app in $listed; do
+    for id in $(jq -r --arg app "$app" '(.recipes[$app].entries // [$app])[]' "$apps_file"); do
+      point "$id" "$app" || say "couldn't point $id.desktop at Project Spaces"
+    done
+  done
+
+  shopt -s nullglob
+  for file in "$data_home"/applications/*.desktop; do
+    app=$(entry_key "$file" X-Project-Spaces-App)
+    [ -n "$app" ] || continue
+    grep -qxF -- "$app" <<<"$listed" || restore "$file"
+  done
+  shopt -u nullglob
+}
+
+# ---------------------------------------------------------------------------
+# Copies
+
+# Make STANDIN link to everything in REAL except the entries named, which are
+# the copy's own. Runs at every start, so it catches up with the real folder.
+# Something new that a program in the copy made there moves into the real
+# folder; a file it saved over a link is set aside in ASIDE, and the real one
+# wins.
+mirror() {
+  local real=$1 standin=$2 aside=$3
+  shift 3
+  local entry name own n
+  mkdir -p -- "$real" "$standin" || return 1
+  for name in "$@"; do
+    [ -L "$standin/$name" ] && rm -f -- "$standin/$name"
+    mkdir -p -- "$standin/$name" || return 1
+  done
+
+  shopt -s nullglob dotglob
+  for entry in "$real"/*; do
+    name=${entry##*/}
+    own=0
+    for n in "$@"; do [ "$n" = "$name" ] && own=1; done
+    ((own)) && continue
+    if [ -L "$standin/$name" ]; then
+      [ "$(readlink -- "$standin/$name")" = "$entry" ] || ln -sfn -- "$entry" "$standin/$name"
+    elif [ -e "$standin/$name" ]; then
+      mkdir -p -- "$aside" && rm -rf -- "${aside:?}/$name" && mv -- "$standin/$name" "$aside/$name" &&
+        ln -s -- "$entry" "$standin/$name"
+    else
+      ln -s -- "$entry" "$standin/$name"
+    fi
+  done
+  for entry in "$standin"/*; do
+    name=${entry##*/}
+    own=0
+    for n in "$@"; do [ "$n" = "$name" ] && own=1; done
+    ((own)) && continue
+    if [ -L "$entry" ]; then
+      [ -e "$entry" ] || [ -L "$real/$name" ] || rm -f -- "$entry"
+    elif [ ! -e "$real/$name" ]; then
+      mv -- "$entry" "$real/$name" && ln -s -- "$real/$name" "$entry"
+    fi
+  done
+  shopt -u nullglob dotglob
+}
+
+# Start the project's copy of an app: run "$@" with the copy's folders in
+# place of the app's own.
+run_copy() {
+  local app=$1 space=$2 dry=$3
+  shift 3
+  local spec root
+  spec=$(recipe "$app") || { say "no recipe for $app"; return 1; }
+  # Spaces and the like in a path trip up some build tools, so the folder is
+  # the project's name with anything but letters, digits, ".", "_" and "-"
+  # turned into "-".
+  root=$data_root/$app/${space//[^A-Za-z0-9_.-]/-}
+
+  # Where each of the app's folders goes: pairs of real and copy paths, and
+  # the stand-in folders that need making.
+  local -a reals=() copies=() envs=()
+  local -A own=()
+  local path base label rest name var
+  while IFS= read -r path; do
+    [ -n "$path" ] || continue
+    base="" label=""
+    for pair in "config:$config_home" "cache:$cache_home" "share:$data_home" "state:$state_home"; do
+      if [[ $path == "${pair#*:}"/* ]]; then
+        base=${pair#*:} label=${pair%%:*}
+        break
+      fi
+    done
+    if [ -z "$base" ]; then
+      say "$path isn't under ~/.config, ~/.cache, ~/.local/share or ~/.local/state; list it under homes"
+      return 1
+    fi
+    rest=${path#"$base"/}
+    name=${rest%%/*}
+    own[$label]+="$name"$'\n'
+    reals+=("$path")
+    copies+=("$root/$label/$rest")
+  done < <(jq -r '.data[]?' <<<"$spec")
+
+  while IFS=$'\t' read -r var path; do
+    [ -n "$var" ] || continue
+    reals+=("$path")
+    copies+=("$root/home/${path##*/}")
+    envs+=("$var=$root/home/${path##*/}")
+  done < <(jq -r '.homes // {} | to_entries[] | "\(.key)\t\(.value)"' <<<"$spec")
+
+  for label in "${!own[@]}"; do
+    case $label in
+      config) envs+=("XDG_CONFIG_HOME=$root/config") ;;
+      cache) envs+=("XDG_CACHE_HOME=$root/cache") ;;
+      share) envs+=("XDG_DATA_HOME=$root/share") ;;
+      state) envs+=("XDG_STATE_HOME=$root/state") ;;
+    esac
+  done
+  while IFS= read -r line; do
+    [ -n "$line" ] && envs+=("$line")
+  done < <(jq -r '.env // {} | to_entries[] | "\(.key)=\(.value)"' <<<"$spec")
+  envs+=("OMARCHY_SPACE=$space" "OMARCHY_SPACE_APP=$app")
+
+  local dir
+  dir=$(space_dir "$space")
+  [ -d "$dir" ] || dir=$HOME
+
+  if [ "$dry" = 1 ]; then
+    printf 'copy of %s for %s, data in %s\n' "$app" "$space" "$root"
+    printf 'in %s\n' "$dir"
+    printf '  %s\n' "${envs[@]}"
+    printf 'runs:'
+    printf ' %q' "$@"
+    printf '\n'
+    return 0
+  fi
+
+  local -a names
+  for label in "${!own[@]}"; do
+    mapfile -t names < <(printf '%s' "${own[$label]}" | sort -u)
+    case $label in
+      config) base=$config_home ;;
+      cache) base=$cache_home ;;
+      share) base=$data_home ;;
+      state) base=$state_home ;;
+    esac
+    mirror "$base" "$root/$label" "$root/replaced/$label" "${names[@]}" || { say "couldn't set up $root/$label"; return 1; }
+  done
+  local i
+  for i in "${!copies[@]}"; do
+    mkdir -p -- "${copies[$i]}" || return 1
+  done
+
+  # A new copy starts with the settings the recipe names, taken from yours.
+  if [ ! -e "$root/.seeded" ]; then
+    local source target
+    while IFS= read -r source; do
+      [ -e "$source" ] || continue
+      target=""
+      for i in "${!reals[@]}"; do
+        if [[ $source == "${reals[$i]}" || $source == "${reals[$i]}"/* ]]; then
+          target=${copies[$i]}${source#"${reals[$i]}"}
+          break
+        fi
+      done
+      [ -n "$target" ] && [ ! -e "$target" ] || continue
+      mkdir -p -- "${target%/*}" && cp -a --reflink=auto -- "$source" "$target"
+    done < <(jq -r '.seed[]?' <<<"$spec")
+    : >"$root/.seeded"
+  fi
+
+  # Tell Project Spaces which process is the copy: this one, which becomes the
+  # app. Chromium-based apps overwrite what /proc shows of their environment,
+  # so it can't go by OMARCHY_SPACE. The start time tells a reused pid apart.
+  local records=$state_dir/copies record start
+  mkdir -p -- "$records"
+  shopt -s nullglob
+  for record in "$records"/*; do
+    [ -d "/proc/${record##*/}" ] || rm -f -- "$record"
+  done
+  shopt -u nullglob
+  start=$(sed 's/.*) //' "/proc/$$/stat" | cut -d' ' -f20)
+  printf '%s\t%s\t%s\n' "$space" "$app" "$start" >"$records/$$"
+
+  cd -- "$dir" || cd || return 1
+  exec env -- "${envs[@]}" "$@"
+}
+
+# ---------------------------------------------------------------------------
+
+space="" space_given=0 dry=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    --space) space=${2-}; space_given=1; shift 2 ;;
+    --space=*) space=${1#--space=}; space_given=1; shift ;;
+    --dry-run) dry=1; shift ;;
+    sync) sync_entries; exit ;;
+    -h | --help) sed -n '2,/^$/ s/^# \{0,1\}//p' "$self"; exit 0 ;;
+    *) break ;;
+  esac
+done
+
+app=${1-}
+[ -n "$app" ] || { say "which app?"; exit 2; }
+shift
+[ "${1-}" = "--" ] && shift
+
+if [ $# -eq 0 ]; then
+  line=$(entry_command "$app") || { say "no launcher entry for $app"; exit 1; }
+  # Drop the entry's field codes; the files and links come in as arguments.
+  line=$(sed -E 's/(^|[[:space:]])%[fFuUdDnNickvm]([[:space:]]|$)/\1\2/g; s/(^|[[:space:]])%[fFuUdDnNickvm]([[:space:]]|$)/\1\2/g; s/%%/%/g' <<<"$line")
+  eval "set -- $line"
+fi
+
+((space_given)) || space=$(space_on_screen)
+
+if [ -n "$space" ] && lists "$space" "$app"; then
+  run_copy "$app" "$space" "$dry" "$@"
+  exit
+fi
+
+if [ "$dry" = 1 ]; then
+  printf 'the app itself, not a copy\nruns:'
+  printf ' %q' "$@"
+  printf '\n'
+  exit 0
+fi
+exec "$@"

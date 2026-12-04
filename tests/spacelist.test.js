@@ -215,7 +215,7 @@ test("a space takes its own colour, a theme colour it names, or the theme's next
 })
 
 test("a card's initial is its name's first letter, upper case", () => {
-  assert.equal(SpaceList.monogram("niscai"), "N")
+  assert.equal(SpaceList.monogram("nimbus"), "N")
   assert.equal(SpaceList.monogram(".dotfiles"), "D")
   assert.equal(SpaceList.monogram("😀 fun"), "😀")
   assert.equal(SpaceList.monogram(""), "")
